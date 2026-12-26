@@ -5,7 +5,8 @@
 //! original staying where it was.
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -54,10 +55,32 @@ pub struct Store {
     used: Vec<Used>,
 }
 
-/// Deletes a screenshot's original once the shelf has it, unless the two no
-/// longer hold the same thing.
+/// Compares in pieces, because dropped files can be larger than memory.
+fn same_contents(a: &Path, b: &Path) -> io::Result<bool> {
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0; 1 << 20], vec![0; 1 << 20]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(b.read(&mut y[..1])? == 0);
+        }
+        match b.read_exact(&mut y[..n]) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            r => r?,
+        }
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Deletes an original once the shelf has it, unless the two no longer hold
+/// the same thing.
 pub fn remove_original(original: &Path, copy: &Path) -> io::Result<()> {
-    if fs::read(original)? != fs::read(copy)? {
+    if !same_contents(original, copy)? {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "changed since it was copied"));
     }
     fs::remove_file(original)
@@ -76,7 +99,7 @@ pub fn is_own_copy(root: &Path, new: &Path) -> bool {
         .map(|f| f.path())
         .filter(|p| new_stem.starts_with(&stem(p)))
         .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() == meta.len()))
-        .any(|p| matches!((fs::read(p), fs::read(new)), (Ok(a), Ok(b)) if a == b))
+        .any(|p| same_contents(&p, new).unwrap_or(false))
 }
 
 /// Copies `src` into the shelf folder. Safe to call off the main thread; the
@@ -287,6 +310,18 @@ mod tests {
         fs::write(&src, b"abc").unwrap();
         remove_original(&src, &s.path(&i)).unwrap();
         assert!(!src.exists() && s.path(&i).is_file());
+    }
+
+    #[test]
+    fn large_files_are_compared_to_the_end() {
+        let d = testdir("large");
+        let mut data = vec![7u8; (2 << 20) + 5];
+        fs::write(d.join("a"), &data).unwrap();
+        fs::write(d.join("b"), &data).unwrap();
+        *data.last_mut().unwrap() = 8;
+        fs::write(d.join("c"), &data).unwrap();
+        assert!(same_contents(&d.join("a"), &d.join("b")).unwrap());
+        assert!(!same_contents(&d.join("a"), &d.join("c")).unwrap());
     }
 
     #[test]

@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use system::{log, Thumb};
-use views::{Catcher, Delegate, Root, Tile};
+use views::{Catcher, Choice, Delegate, Root, Tile};
 
 thread_local! {
     static APP: OnceCell<&'static App> = const { OnceCell::new() };
@@ -72,6 +72,8 @@ pub struct App {
     strip: Retained<NSView>,
     drop_glow: Retained<CALayer>,
     hint: Retained<NSTextField>,
+    /// "Cut" and "Copy", shown in place of the tiles after a drop.
+    choices: [Retained<Choice>; 2],
     sky: Retained<NSPanel>,
     sky_view: Retained<NSView>,
     _status: Retained<NSStatusItem>,
@@ -87,6 +89,12 @@ pub struct App {
     flights: Cell<u32>,
     folder_blocked: Cell<bool>,
     menu_target: RefCell<Option<String>>,
+    /// Dropped files waiting for a choice between Cut and Copy.
+    waiting: RefCell<Vec<PathBuf>>,
+    drops: Cell<u64>,
+    /// Something fills the screen, so the island stays away.
+    hidden: Cell<bool>,
+    ticks: Cell<u32>,
 }
 
 pub fn run() {
@@ -117,7 +125,6 @@ fn panel(mtm: MainThreadMarker, level: NSWindowLevel) -> Retained<NSPanel> {
     p.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::Stationary
-            | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
     p
@@ -180,6 +187,11 @@ fn launch(delegate: &Delegate) {
     hint.setFont(Some(&NSFont::systemFontOfSize(13.0)));
     hint.setAlignment(NSTextAlignment::Center);
     content.addSubview(&hint);
+    let choices = [Choice::new(mtm, true), Choice::new(mtm, false)];
+    for c in &choices {
+        c.setHidden(true);
+        content.addSubview(c);
+    }
     let drop_glow = CALayer::layer();
     drop_glow.setCornerRadius(layout::TILE_RADIUS + 4.0);
     drop_glow.setBorderWidth(2.0);
@@ -219,6 +231,7 @@ fn launch(delegate: &Delegate) {
         strip,
         drop_glow,
         hint,
+        choices,
         sky,
         sky_view,
         _status: status,
@@ -233,6 +246,10 @@ fn launch(delegate: &Delegate) {
         flights: Cell::new(0),
         folder_blocked: Cell::new(false),
         menu_target: RefCell::new(None),
+        waiting: RefCell::default(),
+        drops: Cell::new(0),
+        hidden: Cell::new(false),
+        ticks: Cell::new(0),
     }));
     APP.with(|a| {
         let _ = a.set(app);
@@ -297,6 +314,10 @@ impl App {
             self.content.setFrame(full);
             self.clip.setFrame(ns(l.clip));
             self.hint.setFrame(ns(Rect::new(l.clip.x, l.clip.y + l.clip.h / 2.0 - 10.0, l.clip.w, 20.0)));
+            let half = (l.clip.w - 12.0) / 2.0;
+            for (c, x) in self.choices.iter().zip([l.clip.x, l.clip.x + half + 12.0]) {
+                c.setFrame(ns(Rect::new(x, l.clip.y, half, l.clip.h)));
+            }
             self.drop_glow.setFrame(ns(l.clip.grown(6.0)));
             self.mask.setFrame(full);
             self.mask.setContentsScale(self.scale.get());
@@ -307,7 +328,7 @@ impl App {
     }
 
     pub fn open(&self) {
-        if self.state.get() == State::Open {
+        if self.state.get() == State::Open || self.hidden.get() {
             return;
         }
         self.state.set(State::Open);
@@ -348,11 +369,17 @@ impl App {
     /// Follows the pointer. Tracking areas already open the shelf at once;
     /// this decides when to close it, and is a safety net for opening.
     fn poll(&self) {
+        self.ticks.set(self.ticks.get() + 1);
+        if self.ticks.get() % 3 == 0 {
+            self.make_way();
+        }
         let p = NSEvent::mouseLocation();
         let l = self.layout.get();
         let on_notch = l.notch.grown(1.0).contains(p.x, p.y);
         if self.state.get() == State::Open {
-            let pinned = self.menu_open.get() || self.pinned_until.get().is_some_and(|t| t > Instant::now());
+            let pinned = self.menu_open.get()
+                || !self.waiting.borrow().is_empty()
+                || self.pinned_until.get().is_some_and(|t| t > Instant::now());
             if pinned || on_notch || l.island.grown(8.0).contains(p.x, p.y) {
                 self.ticks_outside.set(0);
             } else {
@@ -366,6 +393,32 @@ impl App {
         }
         let ms = if self.state.get() == State::Closed { 200 } else { 80 };
         later(ms, |app| app.poll());
+    }
+
+    /// Hides the island while a game, video or any app is full screen.
+    fn make_way(&self) {
+        let full = system::something_is_full_screen(self.mtm, self.layout.get().screen);
+        if full == self.hidden.get() {
+            return;
+        }
+        self.hidden.set(full);
+        if full {
+            self.generation.set(self.generation.get() + 1);
+            self.catcher.orderOut(None);
+            self.sky.orderOut(None);
+            if self.state.get() != State::Closed {
+                self.state.set(State::Closing);
+                self.glow(false);
+                self.content.setAlphaValue(0.0);
+                anim::instantly(|| {
+                    self.mask.removeAllAnimations();
+                    self.mask.setPath(Some(&anim::island_path(&self.layout.get(), false)));
+                });
+                self.finish_closing();
+            }
+        } else {
+            self.catcher.orderFrontRegardless();
+        }
     }
 
     fn pin(&self, ms: u64) {
@@ -392,7 +445,12 @@ impl App {
             "Take a screenshot, or drop a file here"
         };
         self.hint.setStringValue(&NSString::from_str(text));
-        self.hint.setHidden(!empty);
+        let asking = !self.waiting.borrow().is_empty();
+        self.hint.setHidden(!empty || asking);
+        self.clip.setHidden(asking);
+        for c in &self.choices {
+            c.setHidden(!asking);
+        }
     }
 
     // MARK: Tiles
@@ -512,9 +570,29 @@ impl App {
 
     // MARK: Files coming in
 
-    /// Copies dropped files on a background thread, then shows them.
+    /// Asks whether dropped files should be cut or copied. Without an answer
+    /// they are copied, since that changes nothing about the originals.
     pub fn accept(&self, files: Vec<PathBuf>) {
         self.glow(false);
+        self.waiting.borrow_mut().extend(files);
+        self.update_hint();
+        self.open();
+        let drop = self.drops.get() + 1;
+        self.drops.set(drop);
+        later(15_000, move |app| {
+            if app.drops.get() == drop {
+                app.choose(false);
+            }
+        });
+    }
+
+    /// Takes the waiting files in on a background thread, then shows them.
+    pub fn choose(&self, cut: bool) {
+        let files = self.waiting.take();
+        self.update_hint();
+        if files.is_empty() {
+            return;
+        }
         self.pin(1500);
         let root = self.store.borrow().root().to_owned();
         std::thread::spawn(move || {
@@ -523,8 +601,11 @@ impl App {
                     Ok(item) => {
                         let thumb = system::thumbnail(&copy_path(&root, &item), 480);
                         on_main(move |app| {
-                            let (tile, _) = app.insert(item, thumb.as_ref());
+                            let (tile, saved) = app.insert(item, thumb.as_ref());
                             anim::pop(&tile);
+                            if cut && saved {
+                                delete_original(f, tile.path().to_owned());
+                            }
                         });
                     }
                     Err(e) => log(&format!("could not add a dropped file: {e}")),
@@ -539,14 +620,14 @@ impl App {
         let (tile, saved) = self.insert(item, thumb.as_ref());
         if saved {
             // Unused screenshots live on the shelf only.
-            let copy = tile.path().to_owned();
-            std::thread::spawn(move || {
-                if let Err(e) = store::remove_original(&original, &copy) {
-                    log(&format!("left the original screenshot in place: {e}"));
-                }
-            });
+            delete_original(original, tile.path().to_owned());
+        }
+        if self.hidden.get() {
+            return;
         }
         let open = self.state.get() == State::Open;
+        // The tiles are out of sight while Cut and Copy are showing.
+        let onto_tile = open && self.waiting.borrow().is_empty();
         let calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
         let (Some(thumb), Some(host), false) = (thumb, self.sky_view.layer(), calm) else {
             self.gulp();
@@ -555,9 +636,9 @@ impl App {
         let l = self.layout.get();
         let size = (CGImage::width(Some(&thumb.image)) as f64, CGImage::height(Some(&thumb.image)) as f64);
         let from = l.flight_start(size, open);
-        let to = l.flight_end(from, open);
+        let to = l.flight_end(from, onto_tile);
         let local = move |r: Rect| ns(Rect::new(r.x - l.screen.x, r.y - l.screen.y, r.w, r.h));
-        if open {
+        if onto_tile {
             tile.setAlphaValue(0.0);
             self.pin(1500);
         }
@@ -572,7 +653,7 @@ impl App {
 
         later(280, move |app| {
             if let Some(p) = app.flying(&id) {
-                anim::fly(&p, local(to), if open { layout::TILE_RADIUS } else { 5.0 }, !open);
+                anim::fly(&p, local(to), if onto_tile { layout::TILE_RADIUS } else { 5.0 }, !onto_tile);
             }
             later(anim::FLIGHT_MS - 130, |app| app.gulp());
             later(anim::FLIGHT_MS, move |app| app.land(&id));
@@ -581,7 +662,7 @@ impl App {
 
     /// The closed island swells for a moment.
     fn gulp(&self) {
-        if self.state.get() != State::Closed {
+        if self.state.get() != State::Closed || self.hidden.get() {
             return;
         }
         self.state.set(State::Closing);
@@ -691,6 +772,15 @@ impl App {
 
 fn copy_path(root: &Path, item: &Item) -> PathBuf {
     root.join("Items").join(&item.id).join(&item.name)
+}
+
+/// Only once the shelf's copy is on record, and only if it is identical.
+fn delete_original(original: PathBuf, copy: PathBuf) {
+    std::thread::spawn(move || {
+        if let Err(e) = store::remove_original(&original, &copy) {
+            log(&format!("left the original in place: {e}"));
+        }
+    });
 }
 
 /// Runs on the watcher thread.

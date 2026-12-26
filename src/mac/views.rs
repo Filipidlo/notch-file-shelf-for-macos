@@ -186,6 +186,100 @@ impl Root {
     }
 }
 
+// MARK: Cut and Copy
+
+define_class!(
+    // SAFETY: as above.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NotchShelfChoice"]
+    #[ivars = bool]
+    pub struct Choice;
+
+    unsafe impl NSObjectProtocol for Choice {}
+
+    impl Choice {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool {
+            true
+        }
+        // The icon and labels are decoration; every click is for the button.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, p: NSPoint) -> *const NSView {
+            let f = self.frame();
+            let inside = p.x >= f.origin.x
+                && p.x < f.origin.x + f.size.width
+                && p.y >= f.origin.y
+                && p.y < f.origin.y + f.size.height;
+            if inside && !self.isHidden() { &**self } else { std::ptr::null() }
+        }
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _e: &NSEvent) {
+            self.shade(0.26);
+        }
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _e: &NSEvent) {
+            self.shade(0.14);
+        }
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _e: &NSEvent) {
+            self.shade(0.38);
+        }
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, e: &NSEvent) {
+            self.shade(0.14);
+            let p = self.convertPoint_fromView(e.locationInWindow(), None);
+            let size = self.bounds().size;
+            if p.x >= 0.0 && p.y >= 0.0 && p.x <= size.width && p.y <= size.height {
+                with_app(|app| app.choose(*self.ivars()));
+            }
+        }
+    }
+);
+
+impl Choice {
+    pub fn new(mtm: MainThreadMarker, cut: bool) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(cut);
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: ZERO] };
+        v.setWantsLayer(true);
+        if let Some(l) = v.layer() {
+            l.setCornerRadius(TILE_RADIUS);
+        }
+        v.shade(0.14);
+        track(&v);
+        let (title, detail, symbol) = if cut {
+            ("Cut", "Removes the original file", ns_string!("scissors"))
+        } else {
+            ("Copy", "Keeps the original where it is", ns_string!("doc.on.doc"))
+        };
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        if let Some(i) = NSImage::imageWithSystemSymbolName_accessibilityDescription(symbol, None) {
+            let icon = NSImageView::imageViewWithImage(&i, mtm);
+            icon.setContentTintColor(Some(&white(0.95)));
+            icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            icon.setFrame(rect(20.0, (TILE_H - 26.0) / 2.0, 26.0, 26.0));
+            v.addSubview(&icon);
+        }
+        for (text, font, tone, y, h) in [
+            (title, NSFont::boldSystemFontOfSize(15.0), 0.95, 42.0, 20.0),
+            (detail, NSFont::systemFontOfSize(11.0), 0.6, 24.0, 16.0),
+        ] {
+            let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+            label.setFont(Some(&font));
+            label.setTextColor(Some(&white(tone)));
+            label.setFrame(rect(60.0, y, 205.0, h));
+            v.addSubview(&label);
+        }
+        v
+    }
+
+    fn shade(&self, tone: f64) {
+        if let Some(l) = self.layer() {
+            l.setBackgroundColor(Some(&white(tone).CGColor()));
+        }
+    }
+}
+
 // MARK: One thing on the shelf
 
 pub struct TileState {

@@ -8,6 +8,7 @@ use block2::RcBlock;
 use objc2::{rc::Retained, runtime::AnyClass, MainThreadMarker};
 use objc2_app_kit::*;
 use objc2_core_foundation::*;
+use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::*;
 use objc2_image_io::*;
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
@@ -239,6 +240,33 @@ pub fn watch_screenshots() {
             std::thread::sleep(Duration::from_millis(ms));
         }
     });
+}
+
+/// Either the front app hides the menu bar, as full-screen apps do, or an
+/// ordinary window covers the whole screen, as games in a borderless window do.
+pub fn something_is_full_screen(mtm: MainThreadMarker, screen: Rect) -> bool {
+    let hiding = NSApplicationPresentationOptions::FullScreen
+        | NSApplicationPresentationOptions::HideMenuBar
+        | NSApplicationPresentationOptions::AutoHideMenuBar;
+    if NSApplication::sharedApplication(mtm).currentSystemPresentationOptions().intersects(hiding) {
+        return true;
+    }
+    let which = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(list) = CGWindowListCopyWindowInfo(which, 0) else { return false };
+    // SAFETY: CFArray and NSArray are the same object to the system.
+    let windows = unsafe { &*(&*list as *const CFArray).cast::<NSArray>() };
+    let number = |d: &NSDictionary, key: &NSString| {
+        d.objectForKey(key).and_then(|v| v.downcast::<NSNumber>().ok()).map(|n| n.doubleValue())
+    };
+    windows.iter().filter_map(|w| w.downcast::<NSDictionary>().ok()).any(|w| {
+        let bounds = w.objectForKey(ns_string!("kCGWindowBounds")).and_then(|b| b.downcast::<NSDictionary>().ok());
+        let Some(b) = bounds else { return false };
+        number(&w, ns_string!("kCGWindowLayer")) == Some(0.0)
+            && number(&w, ns_string!("kCGWindowAlpha")).is_some_and(|a| a > 0.0)
+            && number(&b, ns_string!("X")).is_some_and(|x| (x - screen.x).abs() < 1.5)
+            && number(&b, ns_string!("Width")).is_some_and(|v| v >= screen.w - 1.0)
+            && number(&b, ns_string!("Height")).is_some_and(|v| v >= screen.h - 1.0)
+    })
 }
 
 pub fn open_privacy_settings() {
