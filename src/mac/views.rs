@@ -487,7 +487,7 @@ define_class!(
             let choice = system::alert(
                 self.mtm(),
                 "Move everything on the shelf to the Trash?",
-                "Only the shelf's own copies are removed. Your original files stay where they are.",
+                "Screenshots are kept only on the shelf, so this removes them. You can still get them back from the Trash.",
                 &["Move to Trash", "Cancel"],
             );
             if choice == 0 { with_app(|app| app.clear()) }

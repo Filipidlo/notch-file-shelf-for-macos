@@ -447,18 +447,20 @@ impl App {
         });
     }
 
-    fn insert(&self, item: Item, thumb: Option<&Thumb>) -> Retained<Tile> {
+    /// Also returns whether the item is safely on record.
+    fn insert(&self, item: Item, thumb: Option<&Thumb>) -> (Retained<Tile>, bool) {
         let tile = self.make_tile(&item);
         if let Some(t) = thumb {
             tile.set_picture(&t.image);
         }
-        if let Err(e) = self.store.borrow_mut().insert(item) {
+        let saved = self.store.borrow_mut().insert(item);
+        if let Err(e) = &saved {
             log(&format!("saving the list failed: {e}"));
         }
         self.tiles.borrow_mut().insert(0, tile.clone());
         self.set_scroll(0.0);
         self.arrange(self.state.get() == State::Open);
-        tile
+        (tile, saved.is_ok())
     }
 
     pub fn remove(&self, id: &str) {
@@ -520,7 +522,7 @@ impl App {
                     Ok(item) => {
                         let thumb = system::thumbnail(&copy_path(&root, &item), 480);
                         on_main(move |app| {
-                            let tile = app.insert(item, thumb.as_ref());
+                            let (tile, _) = app.insert(item, thumb.as_ref());
                             anim::pop(&tile);
                         });
                     }
@@ -532,8 +534,17 @@ impl App {
 
     /// A small picture rises into the notch, which swells as it swallows it.
     /// The shelf itself only opens if the pointer opens it.
-    fn fly_in(&self, item: Item, thumb: Option<Thumb>) {
-        let tile = self.insert(item, thumb.as_ref());
+    fn fly_in(&self, item: Item, thumb: Option<Thumb>, original: PathBuf) {
+        let (tile, saved) = self.insert(item, thumb.as_ref());
+        if saved {
+            // Unused screenshots live on the shelf only.
+            let copy = tile.path().to_owned();
+            std::thread::spawn(move || {
+                if let Err(e) = store::remove_original(&original, &copy) {
+                    log(&format!("left the original screenshot in place: {e}"));
+                }
+            });
+        }
         let open = self.state.get() == State::Open;
         let calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
         let (Some(thumb), Some(host), false) = (thumb, self.sky_view.layer(), calm) else {
@@ -690,7 +701,8 @@ fn new_screenshot(root: &Path, src: &Path) {
         Ok(item) => {
             let path = copy_path(root, &item);
             let thumb = system::thumbnail(&path, 480);
-            on_main(move |app| app.fly_in(item, thumb));
+            let original = src.to_owned();
+            on_main(move |app| app.fly_in(item, thumb, original));
         }
         Err(e) => log(&format!("could not add a screenshot: {e}")),
     }

@@ -16,8 +16,8 @@
 	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSPrincipalClass</key><string>NSApplication</string>
-	<key>NSDesktopFolderUsageDescription</key><string>Notch Shelf watches for new screenshots here and copies them to the shelf.</string>
-	<key>NSDocumentsFolderUsageDescription</key><string>Notch Shelf watches for new screenshots here and copies them to the shelf.</string>
-	<key>NSDownloadsFolderUsageDescription</key><string>Notch Shelf watches for new screenshots here and copies them to the shelf.</string>
+	<key>NSDesktopFolderUsageDescription</key><string>Notch Shelf watches for new screenshots here and moves them to the shelf.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>Notch Shelf watches for new screenshots here and moves them to the shelf.</string>
+	<key>NSDownloadsFolderUsageDescription</key><string>Notch Shelf watches for new screenshots here and moves them to the shelf.</string>
 </dict>
 </plist>

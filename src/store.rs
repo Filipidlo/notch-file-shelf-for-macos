@@ -54,6 +54,15 @@ pub struct Store {
     used: Vec<Used>,
 }
 
+/// Deletes a screenshot's original once the shelf has it, unless the two no
+/// longer hold the same thing.
+pub fn remove_original(original: &Path, copy: &Path) -> io::Result<()> {
+    if fs::read(original)? != fs::read(copy)? {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "changed since it was copied"));
+    }
+    fs::remove_file(original)
+}
+
 /// Whether `new` is a copy of something the shelf holds or has just handed
 /// out, such as a screenshot dragged back to the Desktop. Finder names such a
 /// copy the same, or with something added ("... 2.png").
@@ -260,6 +269,24 @@ mod tests {
         // A new screenshot of an unchanged screen still counts as new.
         assert!(!is_own_copy(&d, &make("Snímek 0.29.40.png", b"abc")));
         assert!(!is_own_copy(&d, &make("Snímek 0.29.21 3.png", b"abd")));
+    }
+
+    #[test]
+    fn original_goes_only_if_the_copy_matches() {
+        let d = testdir("original");
+        let src = d.join("a.png");
+        fs::write(&src, b"abc").unwrap();
+        let mut s = Store::open(d.clone()).unwrap();
+        let i = import(&d, &src, Kind::Screenshot).unwrap();
+        s.insert(i.clone()).unwrap();
+        fs::write(&src, b"abd").unwrap();
+        assert!(remove_original(&src, &s.path(&i)).is_err());
+        assert!(src.exists());
+        assert!(remove_original(&src, &d.join("missing.png")).is_err());
+        assert!(src.exists());
+        fs::write(&src, b"abc").unwrap();
+        remove_original(&src, &s.path(&i)).unwrap();
+        assert!(!src.exists() && s.path(&i).is_file());
     }
 
     #[test]
