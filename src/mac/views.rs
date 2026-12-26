@@ -260,8 +260,16 @@ define_class!(
             NSDragOperation::Copy
         }
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
-        fn drag_ended(&self, _s: &NSDraggingSession, _p: NSPoint, _o: NSDragOperation) {
-            with_app(|app| app.drag_out(false));
+        fn drag_ended(&self, _s: &NSDraggingSession, _p: NSPoint, op: NSDragOperation) {
+            // Keeps this view alive while it is being removed.
+            let me = self.retain();
+            with_app(|app| {
+                app.drag_out(false);
+                // No operation means the drag was cancelled or refused.
+                if op != NSDragOperation::None {
+                    app.used(&me.item().id);
+                }
+            });
         }
     }
 );

@@ -171,6 +171,7 @@ fn launch(delegate: &Delegate) {
         l.setCornerRadius(layout::TILE_RADIUS);
         l.setMasksToBounds(true);
     }
+    content.setAlphaValue(0.0);
     content.addSubview(&clip);
     let strip = plain_view(mtm);
     clip.addSubview(&strip);
@@ -258,6 +259,7 @@ fn launch(delegate: &Delegate) {
     system::stay_awake_for_events();
     system::watch_screenshots();
     app.poll();
+    app.discard_used();
     later(600, |app| system::first_run(app.mtm));
 }
 
@@ -466,6 +468,10 @@ impl App {
             Ok(None) => return,
             Err(e) => log(&format!("removing failed: {e}")),
         }
+        self.drop_tile(id);
+    }
+
+    fn drop_tile(&self, id: &str) {
         let gone = {
             let mut tiles = self.tiles.borrow_mut();
             tiles.iter().position(|t| t.item().id == id).map(|n| tiles.remove(n))
@@ -474,6 +480,24 @@ impl App {
             t.removeFromSuperview();
         }
         self.arrange(true);
+    }
+
+    /// The item was dropped somewhere, so it leaves the shelf.
+    pub fn used(&self, id: &str) {
+        if let Err(e) = self.store.borrow_mut().mark_used(id) {
+            log(&format!("saving the list failed: {e}"));
+        }
+        self.drop_tile(id);
+    }
+
+    /// Every ten minutes, trashes copies that were dragged out over an hour ago.
+    fn discard_used(&self) {
+        let old = self.store.borrow_mut().expire_used(3600);
+        match old {
+            Ok(files) => files.iter().for_each(|f| system::trash(f)),
+            Err(e) => log(&format!("saving the list failed: {e}")),
+        }
+        later(600_000, |app| app.discard_used());
     }
 
     pub fn clear(&self) {
@@ -506,42 +530,57 @@ impl App {
         });
     }
 
-    fn fly_in(&self, item: Item, small: Option<Thumb>, large: Option<Thumb>) {
-        let tile = self.insert(item, small.as_ref());
+    /// A small picture rises into the notch, which swells as it swallows it.
+    /// The shelf itself only opens if the pointer opens it.
+    fn fly_in(&self, item: Item, thumb: Option<Thumb>) {
+        let tile = self.insert(item, thumb.as_ref());
+        let open = self.state.get() == State::Open;
         let calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-        let (Some(large), false) = (large, calm) else {
-            self.pin(1800);
-            self.open();
-            anim::pop(&tile);
+        let (Some(thumb), Some(host), false) = (thumb, self.sky_view.layer(), calm) else {
+            self.gulp();
             return;
         };
         let l = self.layout.get();
-        let p = NSEvent::mouseLocation();
-        let from = l.flight_start(large.pixels, self.scale.get(), (p.x, p.y));
-        let local = |r: Rect| ns(Rect::new(r.x - l.screen.x, r.y - l.screen.y, r.w, r.h));
-        let Some(host) = self.sky_view.layer() else { return };
-        tile.setAlphaValue(0.0);
+        let size = (CGImage::width(Some(&thumb.image)) as f64, CGImage::height(Some(&thumb.image)) as f64);
+        let from = l.flight_start(size, open);
+        let to = l.flight_end(from, open);
+        let local = move |r: Rect| ns(Rect::new(r.x - l.screen.x, r.y - l.screen.y, r.w, r.h));
+        if open {
+            tile.setAlphaValue(0.0);
+            self.pin(1500);
+        }
         self.flights.set(self.flights.get() + 1);
-        let picture = anim::flying_picture(&large.image, local(from), self.scale.get());
+        let picture = anim::flying_picture(&thumb.image, local(from), self.scale.get());
+        // The layer cannot move into the timers below, so they find it by name.
+        let id = tile.item().id.clone();
+        picture.setName(Some(&NSString::from_str(&id)));
         host.addSublayer(&picture);
         self.sky.orderFrontRegardless();
         anim::appear(&picture);
 
-        let id = tile.item().id.clone();
-        // Main-thread-only objects cannot cross into the closure, so the layer
-        // is looked up again by name.
-        picture.setName(Some(&NSString::from_str(&id)));
-        self.pin(3000);
-        later(420, move |app| {
-            app.pin(2600);
-            app.open();
-            let l = app.layout.get();
-            let to = l.first_tile();
-            let to = ns(Rect::new(to.x - l.screen.x, to.y - l.screen.y, to.w, to.h));
+        later(280, move |app| {
             if let Some(p) = app.flying(&id) {
-                anim::fly(&p, to, layout::TILE_RADIUS);
+                anim::fly(&p, local(to), if open { layout::TILE_RADIUS } else { 5.0 }, !open);
             }
+            later(anim::FLIGHT_MS - 130, |app| app.gulp());
             later(anim::FLIGHT_MS, move |app| app.land(&id));
+        });
+    }
+
+    /// The closed island swells for a moment.
+    fn gulp(&self) {
+        if self.state.get() != State::Closed {
+            return;
+        }
+        self.state.set(State::Closing);
+        let gen = self.generation.get() + 1;
+        self.generation.set(gen);
+        self.shelf.orderFrontRegardless();
+        anim::swell(&self.mask, &self.layout.get());
+        later(anim::SWELL_MS + 40, move |app| {
+            if app.generation.get() == gen {
+                app.finish_closing();
+            }
         });
     }
 
@@ -644,12 +683,14 @@ fn copy_path(root: &Path, item: &Item) -> PathBuf {
 
 /// Runs on the watcher thread.
 fn new_screenshot(root: &Path, src: &Path) {
+    if store::is_own_copy(root, src) {
+        return;
+    }
     match store::import(root, src, Kind::Screenshot) {
         Ok(item) => {
             let path = copy_path(root, &item);
-            let small = system::thumbnail(&path, 480);
-            let large = system::thumbnail(&path, 1600);
-            on_main(move |app| app.fly_in(item, small, large));
+            let thumb = system::thumbnail(&path, 480);
+            on_main(move |app| app.fly_in(item, thumb));
         }
         Err(e) => log(&format!("could not add a screenshot: {e}")),
     }

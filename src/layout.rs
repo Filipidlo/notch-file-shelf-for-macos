@@ -28,6 +28,9 @@ pub const TILE_RADIUS: f64 = 12.0;
 pub const ISLAND_RADIUS: f64 = 30.0;
 /// Concave curve where the open island meets the top of the screen.
 pub const FLARE: f64 = 12.0;
+/// Largest size of the little picture that flies into the notch.
+const FLYER_W: f64 = 140.0;
+const FLYER_H: f64 = 90.0;
 const ISLAND_W: f64 = 600.0;
 const PAD: f64 = 18.0;
 /// Room around the open island for the spring to overshoot into.
@@ -82,24 +85,27 @@ impl Layout {
         Rect::new(self.panel.x + self.clip.x, self.panel.y + self.clip.y, TILE_W, TILE_H)
     }
 
-    /// Where a new screenshot of `px` pixels first appears: at a comfortable
-    /// size around the pointer, fully on screen and clear of the shelf.
-    pub fn flight_start(&self, px: (f64, f64), scale: f64, pointer: (f64, f64)) -> Rect {
+    /// Where a new screenshot first appears: small, centred just below the
+    /// notch, about 85% of the way up the screen, or below the open island.
+    pub fn flight_start(&self, image: (f64, f64), open: bool) -> Rect {
         let s = self.screen;
-        let (iw, ih) = ((px.0 / scale).max(1.0), (px.1 / scale).max(1.0));
-        let fit = (s.w * 0.36 / iw).min(s.h * 0.36 / ih).min(1.0);
-        let (w, h) = ((iw * fit).max(48.0), (ih * fit).max(48.0));
-        let full_screen = iw >= s.w * 0.95 && ih >= s.h * 0.9;
-        let (cx, cy) = if full_screen || !s.contains(pointer.0, pointer.1) {
-            (s.x + s.w / 2.0, s.y + s.h * 0.42)
-        } else {
-            pointer
-        };
-        let edge = 24.0;
-        let x = (cx - w / 2.0).clamp(s.x + edge, s.x + s.w - w - edge);
-        let highest = (self.island.y - edge - h).max(s.y + edge);
-        let y = (cy - h / 2.0).clamp(s.y + edge, highest);
-        Rect::new(x, y, w, h)
+        let fit = (FLYER_W / image.0.max(1.0)).min(FLYER_H / image.1.max(1.0));
+        let (w, h) = ((image.0 * fit).max(24.0), (image.1 * fit).max(24.0));
+        let middle = s.y + s.h * 0.86;
+        let top = (middle + h / 2.0).min(if open { self.island.y } else { self.notch.y } - 12.0);
+        Rect::new(self.notch.x + (self.notch.w - w) / 2.0, top - h, w, h)
+    }
+
+    /// Where it ends: shrunk inside the notch, or on the first tile if the
+    /// shelf is open.
+    pub fn flight_end(&self, start: Rect, open: bool) -> Rect {
+        if open {
+            return self.first_tile();
+        }
+        let n = self.notch;
+        let k = (n.h * 0.7 / start.h).min(1.0);
+        let (w, h) = (start.w * k, start.h * k);
+        Rect::new(n.x + (n.w - w) / 2.0, n.y + (n.h - h) / 2.0, w, h)
     }
 }
 
@@ -138,14 +144,16 @@ mod tests {
     }
 
     #[test]
-    fn flights_start_on_screen() {
-        let s = Rect::new(0.0, 0.0, 1280.0, 800.0);
-        let l = Layout::new(s, 32.0, Some((550.0, 550.0)), 32.0);
-        for px in [(2560.0, 1600.0), (4.0, 4.0), (3000.0, 20.0), (20.0, 3000.0), (600.0, 400.0)] {
-            for p in [(0.0, 0.0), (1280.0, 800.0), (640.0, 400.0), (-500.0, 0.0)] {
-                let r = l.flight_start(px, 2.0, p);
-                assert!(inside(r, s) && r.y + r.h < l.island.y, "{px:?} {p:?} {r:?}");
-            }
+    fn flights_are_small_and_stay_near_the_notch() {
+        let s = Rect::new(0.0, 0.0, 1512.0, 982.0);
+        let l = Layout::new(s, 32.0, Some((663.5, 663.5)), 32.0);
+        for image in [(480.0, 312.0), (4.0, 4.0), (480.0, 3.0), (3.0, 480.0)] {
+            let r = l.flight_start(image, false);
+            assert!(r.w <= FLYER_W && r.h <= FLYER_H && r.y >= s.h * 0.8, "{r:?}");
+            assert!(r.y + r.h < l.notch.y);
+            assert!(inside(l.flight_end(r, false), l.notch));
+            let r = l.flight_start(image, true);
+            assert!(r.y + r.h < l.island.y && inside(r, s));
         }
     }
 }

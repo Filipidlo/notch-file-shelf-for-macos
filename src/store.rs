@@ -31,12 +31,43 @@ pub struct Item {
 struct Index {
     version: u32,
     items: Vec<Item>,
+    #[serde(default)]
+    used: Vec<Used>,
+}
+
+/// Dragged out, so no longer shown. The file stays for a while because the
+/// receiving app may still be reading it.
+#[derive(Clone, Serialize, Deserialize)]
+struct Used {
+    item: Item,
+    at: u64,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 pub struct Store {
     root: PathBuf,
     /// Newest first.
     items: Vec<Item>,
+    used: Vec<Used>,
+}
+
+/// Whether `new` is a copy of something the shelf holds or has just handed
+/// out, such as a screenshot dragged back to the Desktop. Finder names such a
+/// copy the same, or with something added ("... 2.png").
+pub fn is_own_copy(root: &Path, new: &Path) -> bool {
+    let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let (new_stem, Ok(meta)) = (stem(new), fs::metadata(new)) else { return false };
+    let Ok(dirs) = fs::read_dir(root.join("Items")) else { return false };
+    dirs.flatten()
+        .filter_map(|d| fs::read_dir(d.path()).ok())
+        .flat_map(|files| files.flatten())
+        .map(|f| f.path())
+        .filter(|p| new_stem.starts_with(&stem(p)))
+        .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() == meta.len()))
+        .any(|p| matches!((fs::read(p), fs::read(new)), (Ok(a), Ok(b)) if a == b))
 }
 
 /// Copies `src` into the shelf folder. Safe to call off the main thread; the
@@ -66,10 +97,10 @@ impl Store {
     pub fn open(root: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(root.join("Items"))?;
         let index = root.join("index.json");
-        let mut store = Store { root, items: Vec::new() };
+        let mut store = Store { root, items: Vec::new(), used: Vec::new() };
         match fs::read(&index) {
             Ok(bytes) => match serde_json::from_slice::<Index>(&bytes) {
-                Ok(i) => store.items = i.items,
+                Ok(i) => (store.items, store.used) = (i.items, i.used),
                 Err(_) => {
                     fs::rename(&index, store.root.join("index.damaged.json"))?;
                     store.items = store.scan()?;
@@ -104,7 +135,7 @@ impl Store {
 
     fn save(&self) -> io::Result<()> {
         let tmp = self.root.join("index.json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&Index { version: 1, items: self.items.clone() })?)?;
+        fs::write(&tmp, serde_json::to_vec_pretty(&Index { version: 1, items: self.items.clone(), used: self.used.clone() })?)?;
         fs::rename(tmp, self.root.join("index.json"))
     }
 
@@ -121,6 +152,28 @@ impl Store {
     pub fn insert(&mut self, item: Item) -> io::Result<()> {
         self.items.insert(0, item);
         self.save()
+    }
+
+    /// Takes an item off the shelf after it was dragged somewhere.
+    pub fn mark_used(&mut self, id: &str) -> io::Result<()> {
+        if let Some(n) = self.items.iter().position(|i| i.id == id) {
+            let item = self.items.remove(n);
+            self.used.push(Used { item, at: now() });
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Forgets items used at least `age` seconds ago and returns their files,
+    /// for the caller to move to the Trash.
+    pub fn expire_used(&mut self, age: u64) -> io::Result<Vec<PathBuf>> {
+        let limit = now().saturating_sub(age);
+        let (old, keep): (Vec<_>, Vec<_>) = self.used.drain(..).partition(|u| u.at <= limit);
+        self.used = keep;
+        if !old.is_empty() {
+            self.save()?;
+        }
+        Ok(old.iter().map(|u| self.path(&u.item)).filter(|p| p.is_file()).collect())
     }
 
     /// Takes an item off the list and returns its file, for the caller to
@@ -174,6 +227,48 @@ mod tests {
         assert!(s.remove("nope").unwrap().is_none());
         fs::remove_file(s.path(&ids[1])).unwrap();
         assert_eq!(Store::open(d).unwrap().items(), [ids[2].clone()]);
+    }
+
+    #[test]
+    fn used_items_leave_the_shelf_but_the_file_waits() {
+        let d = testdir("used");
+        let src = d.join("a.png");
+        fs::write(&src, b"abc").unwrap();
+        let mut s = Store::open(d.clone()).unwrap();
+        let i = import(&d, &src, Kind::Screenshot).unwrap();
+        s.insert(i.clone()).unwrap();
+        s.mark_used(&i.id).unwrap();
+        let mut s = Store::open(d).unwrap();
+        assert!(s.items().is_empty());
+        assert!(s.expire_used(3600).unwrap().is_empty());
+        assert!(s.path(&i).is_file());
+        assert_eq!(s.expire_used(0).unwrap(), [s.path(&i)]);
+        assert!(s.expire_used(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn copies_dragged_back_are_recognised() {
+        let d = testdir("own");
+        let make = |n: &str, b: &[u8]| {
+            fs::write(d.join(n), b).unwrap();
+            d.join(n)
+        };
+        let shot = make("Snímek 0.29.21.png", b"abc");
+        assert!(!is_own_copy(&d, &shot));
+        import(&d, &shot, Kind::Screenshot).unwrap();
+        assert!(is_own_copy(&d, &make("Snímek 0.29.21 2.png", b"abc")));
+        // A new screenshot of an unchanged screen still counts as new.
+        assert!(!is_own_copy(&d, &make("Snímek 0.29.40.png", b"abc")));
+        assert!(!is_own_copy(&d, &make("Snímek 0.29.21 3.png", b"abd")));
+    }
+
+    #[test]
+    fn index_from_the_first_version_loads() {
+        let d = testdir("v1");
+        fs::create_dir_all(d.join("Items/1")).unwrap();
+        fs::write(d.join("Items/1/a.png"), b"x").unwrap();
+        fs::write(d.join("index.json"), r#"{"version":1,"items":[{"id":"1","kind":"screenshot","name":"a.png"}]}"#).unwrap();
+        assert_eq!(Store::open(d).unwrap().items().len(), 1);
     }
 
     #[test]

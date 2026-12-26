@@ -4,7 +4,6 @@ use crate::watcher::Watcher;
 use objc2::{rc::Retained, runtime::AnyClass, MainThreadMarker};
 use objc2_app_kit::*;
 use objc2_core_foundation::*;
-use objc2_core_graphics::CGImage;
 use objc2_foundation::*;
 use objc2_image_io::*;
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
@@ -36,8 +35,6 @@ pub fn log(message: &str) {
 
 pub struct Thumb {
     pub image: Image,
-    /// Size of the original, not of `image`.
-    pub pixels: (f64, f64),
 }
 
 /// Decodes a reduced picture. `None` if the file is not an image.
@@ -45,8 +42,6 @@ pub fn thumbnail(path: &Path, max: i32) -> Option<Thumb> {
     let url = CFURL::from_file_path(path)?;
     unsafe {
         let source = CGImageSource::with_url(&url, None)?;
-        let full = source.image_at_index(0, None)?;
-        let pixels = (CGImage::width(Some(&full)) as f64, CGImage::height(Some(&full)) as f64);
         let yes = CFBoolean::new(true);
         let max = CFNumber::new_i32(max);
         let options = CFDictionary::<CFString, CFType>::from_slices(
@@ -59,7 +54,7 @@ pub fn thumbnail(path: &Path, max: i32) -> Option<Thumb> {
             &[yes.as_ref(), yes.as_ref(), yes.as_ref(), max.as_ref()],
         );
         let image = source.thumbnail_at_index(0, Some(options.as_opaque()))?;
-        Some(Thumb { image, pixels })
+        Some(Thumb { image })
     }
 }
 

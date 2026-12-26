@@ -7,6 +7,8 @@ A shelf for screenshots and files that lives in the MacBook notch. macOS 12 or l
 - `src/layout.rs`: sizes and positions.
 - `src/mac/`: windows and tiles (`mod.rs`, `views.rs`), motion (`anim.rs`), macOS settings, log and login item (`system.rs`).
 
+Dragging something out removes it from the shelf. Its copy goes to the Trash an hour later, once the receiving app has surely read it.
+
 `cargo test` runs the logic tests on any system. `./build.sh` makes `dist/Notch Shelf.zip`; its header lists what it needs.
 
 The app is signed ad hoc, not notarized, so macOS asks before the first launch, and may ask for folder access again after an update.
