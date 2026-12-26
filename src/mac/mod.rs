@@ -153,7 +153,9 @@ fn launch(delegate: &Delegate) {
     let sky = panel(mtm, 29);
     sky.setIgnoresMouseEvents(true);
     // Keeps the flying picture out of the next screenshot.
-    sky.setSharingType(NSWindowSharingType::None);
+    if std::env::var_os("NOTCH_SHELF_TEST").is_none() {
+        sky.setSharingType(NSWindowSharingType::None);
+    }
     let sky_view = plain_view(mtm);
     sky.setContentView(Some(&sky_view));
 

@@ -1,0 +1,27 @@
+name: Mac test
+on:
+  push:
+    branches: [mac-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mac
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - run: cargo test --quiet
+      - name: Build with extra runtime checks
+        # objc2 compares our method signatures with macOS's own in this mode.
+        env: { CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true" }
+        run: ./build.sh
+      - name: Try the app
+        run: bash tests/mac/run.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: results, path: results, retention-days: 7 }
