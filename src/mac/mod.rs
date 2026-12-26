@@ -1,0 +1,658 @@
+//! The macOS app: a tiny window sits on the notch and, on hover or drag,
+//! brings up the shelf window.
+mod anim;
+mod system;
+mod views;
+
+use crate::{
+    layout::{self, Layout, Rect},
+    store::{self, Item, Kind, Store},
+};
+use dispatch2::{DispatchQueue, DispatchTime};
+use objc2::{rc::Retained, runtime::ProtocolObject, sel, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::*;
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGImage;
+use objc2_foundation::*;
+use objc2_quartz_core::*;
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use system::{log, Thumb};
+use views::{Catcher, Delegate, Root, Tile};
+
+thread_local! {
+    static APP: OnceCell<&'static App> = const { OnceCell::new() };
+}
+
+/// Runs `f` with the app. Does nothing before launch has finished.
+fn with_app(f: impl FnOnce(&'static App)) {
+    if let Some(app) = APP.with(|a| a.get().copied()) {
+        f(app)
+    }
+}
+fn on_main(f: impl FnOnce(&'static App) + Send + 'static) {
+    DispatchQueue::main().exec_async(move || with_app(f));
+}
+fn later(ms: u64, f: impl FnOnce(&'static App) + Send + 'static) {
+    let Ok(when) = DispatchTime::try_from(Duration::from_millis(ms)) else { return };
+    let _ = DispatchQueue::main().after(when, move || with_app(f));
+}
+
+fn ns(r: Rect) -> NSRect {
+    NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.w, r.h))
+}
+fn white(a: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, a)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Closed,
+    Open,
+    /// Shrinking back; the window is still on screen.
+    Closing,
+}
+
+pub struct App {
+    mtm: MainThreadMarker,
+    delegate: Retained<Delegate>,
+    store: RefCell<Store>,
+    layout: Cell<Layout>,
+    scale: Cell<f64>,
+
+    catcher: Retained<NSPanel>,
+    shelf: Retained<NSPanel>,
+    island: Retained<NSView>,
+    mask: Retained<CAShapeLayer>,
+    content: Retained<NSView>,
+    clip: Retained<NSView>,
+    strip: Retained<NSView>,
+    drop_glow: Retained<CALayer>,
+    hint: Retained<NSTextField>,
+    sky: Retained<NSPanel>,
+    sky_view: Retained<NSView>,
+    _status: Retained<NSStatusItem>,
+
+    tiles: RefCell<Vec<Retained<Tile>>>,
+    state: Cell<State>,
+    generation: Cell<u64>,
+    ticks_outside: Cell<u32>,
+    pinned_until: Cell<Option<Instant>>,
+    menu_open: Cell<bool>,
+    dragging_out: Cell<bool>,
+    scroll: Cell<f64>,
+    flights: Cell<u32>,
+    folder_blocked: Cell<bool>,
+    menu_target: RefCell<Option<String>>,
+}
+
+pub fn run() {
+    std::panic::set_hook(Box::new(|p| log(&format!("CRASH {p}"))));
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let delegate = Delegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+}
+
+fn panel(mtm: MainThreadMarker, level: NSWindowLevel) -> Retained<NSPanel> {
+    let p = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(10.0, 10.0)),
+        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    unsafe { p.setReleasedWhenClosed(false) };
+    p.setOpaque(false);
+    p.setBackgroundColor(Some(&NSColor::clearColor()));
+    p.setHasShadow(false);
+    p.setHidesOnDeactivate(false);
+    p.setLevel(level);
+    p.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    p.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    p
+}
+
+fn plain_view(mtm: MainThreadMarker) -> Retained<NSView> {
+    let v = NSView::new(mtm);
+    v.setWantsLayer(true);
+    v
+}
+
+/// Called once, from `applicationDidFinishLaunching`.
+fn launch(delegate: &Delegate) {
+    let mtm = delegate.mtm();
+    log(&format!("launch {} on {}", env!("CARGO_PKG_VERSION"), NSProcessInfo::processInfo().operatingSystemVersionString()));
+    let root_dir = system::home().join("Library/Application Support/Notch Shelf");
+    let store = match Store::open(root_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            log(&format!("cannot open shelf folder: {e}"));
+            system::alert(mtm, "Notch Shelf can't open its folder", &e.to_string(), &["Quit"]);
+            NSApplication::sharedApplication(mtm).terminate(None);
+            return;
+        }
+    };
+
+    // Just above the menu bar (24), below menus (101).
+    let catcher = panel(mtm, 27);
+    catcher.setContentView(Some(&Catcher::new(mtm)));
+    let shelf = panel(mtm, 28);
+    let root = Root::new(mtm);
+    shelf.setContentView(Some(&root));
+    let sky = panel(mtm, 29);
+    sky.setIgnoresMouseEvents(true);
+    // Keeps the flying picture out of the next screenshot.
+    sky.setSharingType(NSWindowSharingType::None);
+    let sky_view = plain_view(mtm);
+    sky.setContentView(Some(&sky_view));
+
+    let island = plain_view(mtm);
+    let mask = CAShapeLayer::layer();
+    if let Some(l) = island.layer() {
+        l.setBackgroundColor(Some(&NSColor::blackColor().CGColor()));
+        unsafe { l.setMask(Some(&mask)) };
+    }
+    root.addSubview(&island);
+    let content = plain_view(mtm);
+    island.addSubview(&content);
+    let clip = plain_view(mtm);
+    if let Some(l) = clip.layer() {
+        l.setCornerRadius(layout::TILE_RADIUS);
+        l.setMasksToBounds(true);
+    }
+    content.addSubview(&clip);
+    let strip = plain_view(mtm);
+    clip.addSubview(&strip);
+    let hint = NSTextField::labelWithString(ns_string!(""), mtm);
+    hint.setTextColor(Some(&white(0.55)));
+    hint.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+    hint.setAlignment(NSTextAlignment::Center);
+    content.addSubview(&hint);
+    let drop_glow = CALayer::layer();
+    drop_glow.setCornerRadius(layout::TILE_RADIUS + 4.0);
+    drop_glow.setBorderWidth(2.0);
+    drop_glow.setBorderColor(Some(&white(0.6).CGColor()));
+    drop_glow.setBackgroundColor(Some(&white(0.08).CGColor()));
+    drop_glow.setOpacity(0.0);
+    if let Some(l) = content.layer() {
+        l.addSublayer(&drop_glow);
+    }
+
+    let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+    if let Some(b) = status.button(mtm) {
+        match NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            ns_string!("tray.full"),
+            Some(ns_string!("Notch Shelf")),
+        ) {
+            Some(i) => b.setImage(Some(&i)),
+            None => b.setTitle(ns_string!("Shelf")),
+        }
+    }
+    let menu = NSMenu::new(mtm);
+    menu.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+    status.setMenu(Some(&menu));
+
+    let app: &'static App = Box::leak(Box::new(App {
+        mtm,
+        delegate: delegate.retain_self(),
+        store: RefCell::new(store),
+        layout: Cell::new(Layout::new(Rect::new(0.0, 0.0, 1440.0, 900.0), 0.0, None, 24.0)),
+        scale: Cell::new(2.0),
+        catcher,
+        shelf,
+        island,
+        mask,
+        content,
+        clip,
+        strip,
+        drop_glow,
+        hint,
+        sky,
+        sky_view,
+        _status: status,
+        tiles: RefCell::default(),
+        state: Cell::new(State::Closed),
+        generation: Cell::new(0),
+        ticks_outside: Cell::new(0),
+        pinned_until: Cell::new(None),
+        menu_open: Cell::new(false),
+        dragging_out: Cell::new(false),
+        scroll: Cell::new(0.0),
+        flights: Cell::new(0),
+        folder_blocked: Cell::new(false),
+        menu_target: RefCell::new(None),
+    }));
+    APP.with(|a| {
+        let _ = a.set(app);
+    });
+
+    app.place_windows();
+    let items = app.store.borrow().items().to_vec();
+    for item in &items {
+        let tile = app.make_tile(item);
+        app.tiles.borrow_mut().push(tile);
+    }
+    app.arrange(false);
+    app.catcher.orderFrontRegardless();
+    app.load_thumbnails(items);
+
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+            delegate,
+            sel!(screensChanged:),
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+        );
+    }
+    system::stay_awake_for_events();
+    system::watch_screenshots();
+    app.poll();
+    later(600, |app| system::first_run(app.mtm));
+}
+
+impl App {
+    // MARK: Windows
+
+    pub fn place_windows(&self) {
+        let screens = NSScreen::screens(self.mtm);
+        let Some(screen) = screens
+            .iter()
+            .find(|s| s.safeAreaInsets().top > 0.0)
+            .or_else(|| screens.firstObject())
+        else {
+            return;
+        };
+        let f = screen.frame();
+        let vis = screen.visibleFrame();
+        let frame = Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height);
+        let inset = screen.safeAreaInsets().top;
+        let sides = (inset > 0.0)
+            .then(|| (screen.auxiliaryTopLeftArea().size.width, screen.auxiliaryTopRightArea().size.width));
+        let menu_bar = frame.y + frame.h - (vis.origin.y + vis.size.height);
+        let l = Layout::new(frame, inset, sides, menu_bar);
+        log(&format!("screen {frame:?} notch {:?} real={}", l.notch, inset > 0.0));
+        self.layout.set(l);
+        self.scale.set(screen.backingScaleFactor());
+
+        self.catcher.setFrame_display(ns(l.notch), true);
+        self.shelf.setFrame_display(ns(l.panel), true);
+        self.sky.setFrame_display(ns(l.screen), true);
+        let full = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(l.panel.w, l.panel.h));
+        anim::instantly(|| {
+            self.island.setFrame(full);
+            self.content.setFrame(full);
+            self.clip.setFrame(ns(l.clip));
+            self.hint.setFrame(ns(Rect::new(l.clip.x, l.clip.y + l.clip.h / 2.0 - 10.0, l.clip.w, 20.0)));
+            self.drop_glow.setFrame(ns(l.clip.grown(6.0)));
+            self.mask.setFrame(full);
+            self.mask.setContentsScale(self.scale.get());
+            self.mask.removeAllAnimations();
+            self.mask.setPath(Some(&anim::island_path(&l, self.state.get() == State::Open)));
+        });
+        self.arrange(false);
+    }
+
+    pub fn open(&self) {
+        if self.state.get() == State::Open {
+            return;
+        }
+        self.state.set(State::Open);
+        self.generation.set(self.generation.get() + 1);
+        self.ticks_outside.set(0);
+        self.update_hint();
+        self.shelf.orderFrontRegardless();
+        anim::morph(&self.mask, &anim::island_path(&self.layout.get(), true), true);
+        anim::fade(&self.content, 1.0, 0.22, 0.08);
+    }
+
+    fn close(&self) {
+        if self.state.get() != State::Open {
+            return;
+        }
+        self.state.set(State::Closing);
+        let gen = self.generation.get() + 1;
+        self.generation.set(gen);
+        self.glow(false);
+        anim::fade(&self.content, 0.0, 0.12, 0.0);
+        anim::morph(&self.mask, &anim::island_path(&self.layout.get(), false), false);
+        later(450, move |app| {
+            if app.generation.get() == gen {
+                app.finish_closing();
+            }
+        });
+    }
+
+    fn finish_closing(&self) {
+        // The window a drag started from has to outlive the drag.
+        if self.state.get() == State::Closing && !self.dragging_out.get() {
+            self.state.set(State::Closed);
+            self.shelf.orderOut(None);
+            self.set_scroll(0.0);
+        }
+    }
+
+    /// Follows the pointer. Tracking areas already open the shelf at once;
+    /// this decides when to close it, and is a safety net for opening.
+    fn poll(&self) {
+        let p = NSEvent::mouseLocation();
+        let l = self.layout.get();
+        let on_notch = l.notch.grown(1.0).contains(p.x, p.y);
+        if self.state.get() == State::Open {
+            let pinned = self.menu_open.get() || self.pinned_until.get().is_some_and(|t| t > Instant::now());
+            if pinned || on_notch || l.island.grown(8.0).contains(p.x, p.y) {
+                self.ticks_outside.set(0);
+            } else {
+                self.ticks_outside.set(self.ticks_outside.get() + 1);
+                if self.ticks_outside.get() >= 3 {
+                    self.close();
+                }
+            }
+        } else if on_notch && !self.dragging_out.get() {
+            self.open();
+        }
+        let ms = if self.state.get() == State::Closed { 200 } else { 80 };
+        later(ms, |app| app.poll());
+    }
+
+    fn pin(&self, ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        if self.pinned_until.get().is_none_or(|t| t < until) {
+            self.pinned_until.set(Some(until));
+        }
+    }
+
+    pub fn show_briefly(&self) {
+        self.pin(2500);
+        self.open();
+    }
+
+    pub fn glow(&self, on: bool) {
+        self.drop_glow.setOpacity(if on { 1.0 } else { 0.0 });
+    }
+
+    fn update_hint(&self) {
+        let empty = self.tiles.borrow().is_empty();
+        let text = if self.folder_blocked.get() {
+            "Can't see your screenshots folder. Right-click here to fix it."
+        } else {
+            "Take a screenshot, or drop a file here"
+        };
+        self.hint.setStringValue(&NSString::from_str(text));
+        self.hint.setHidden(!empty);
+    }
+
+    // MARK: Tiles
+
+    fn make_tile(&self, item: &Item) -> Retained<Tile> {
+        let tile = Tile::new(self.mtm, item.clone(), self.store.borrow().path(item), self.scale.get());
+        self.strip.addSubview(&tile);
+        tile
+    }
+
+    fn tile(&self, id: &str) -> Option<Retained<Tile>> {
+        self.tiles.borrow().iter().find(|t| t.item().id == id).cloned()
+    }
+
+    fn arrange(&self, animated: bool) {
+        let l = self.layout.get();
+        let tiles = self.tiles.borrow().clone();
+        let width = l.strip_width(tiles.len());
+        let x = self.scroll.get().clamp(0.0, l.max_scroll(tiles.len()));
+        self.scroll.set(x);
+        self.strip.setFrame(ns(Rect::new(-x, 0.0, width, l.clip.h)));
+        anim::group(animated, || {
+            for (n, t) in tiles.iter().enumerate() {
+                t.setFrameOrigin(NSPoint::new(Layout::tile_x(n), 0.0));
+            }
+        });
+        self.update_hint();
+    }
+
+    pub fn set_scroll(&self, x: f64) {
+        let l = self.layout.get();
+        let x = x.clamp(0.0, l.max_scroll(self.tiles.borrow().len()));
+        self.scroll.set(x);
+        self.strip.setFrameOrigin(NSPoint::new(-x, 0.0));
+    }
+    pub fn scroll_by(&self, dx: f64) {
+        self.set_scroll(self.scroll.get() - dx);
+    }
+
+    fn load_thumbnails(&self, items: Vec<Item>) {
+        let jobs: Vec<(String, PathBuf)> =
+            items.iter().map(|i| (i.id.clone(), self.store.borrow().path(i))).collect();
+        std::thread::spawn(move || {
+            for (id, path) in jobs {
+                if let Some(t) = system::thumbnail(&path, 480) {
+                    on_main(move |app| {
+                        if let Some(tile) = app.tile(&id) {
+                            tile.set_picture(&t.image);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn insert(&self, item: Item, thumb: Option<&Thumb>) -> Retained<Tile> {
+        let tile = self.make_tile(&item);
+        if let Some(t) = thumb {
+            tile.set_picture(&t.image);
+        }
+        if let Err(e) = self.store.borrow_mut().insert(item) {
+            log(&format!("saving the list failed: {e}"));
+        }
+        self.tiles.borrow_mut().insert(0, tile.clone());
+        self.set_scroll(0.0);
+        self.arrange(self.state.get() == State::Open);
+        tile
+    }
+
+    pub fn remove(&self, id: &str) {
+        let removed = self.store.borrow_mut().remove(id);
+        match removed {
+            Ok(Some(path)) => system::trash(&path),
+            Ok(None) => return,
+            Err(e) => log(&format!("removing failed: {e}")),
+        }
+        let gone = {
+            let mut tiles = self.tiles.borrow_mut();
+            tiles.iter().position(|t| t.item().id == id).map(|n| tiles.remove(n))
+        };
+        if let Some(t) = gone {
+            t.removeFromSuperview();
+        }
+        self.arrange(true);
+    }
+
+    pub fn clear(&self) {
+        let ids: Vec<String> = self.store.borrow().items().iter().map(|i| i.id.clone()).collect();
+        for id in ids {
+            self.remove(&id);
+        }
+    }
+
+    // MARK: Files coming in
+
+    /// Copies dropped files on a background thread, then shows them.
+    pub fn accept(&self, files: Vec<PathBuf>) {
+        self.glow(false);
+        self.pin(1500);
+        let root = self.store.borrow().root().to_owned();
+        std::thread::spawn(move || {
+            for f in files {
+                match store::import(&root, &f, Kind::File) {
+                    Ok(item) => {
+                        let thumb = system::thumbnail(&copy_path(&root, &item), 480);
+                        on_main(move |app| {
+                            let tile = app.insert(item, thumb.as_ref());
+                            anim::pop(&tile);
+                        });
+                    }
+                    Err(e) => log(&format!("could not add a dropped file: {e}")),
+                }
+            }
+        });
+    }
+
+    fn fly_in(&self, item: Item, small: Option<Thumb>, large: Option<Thumb>) {
+        let tile = self.insert(item, small.as_ref());
+        let calm = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let (Some(large), false) = (large, calm) else {
+            self.pin(1800);
+            self.open();
+            anim::pop(&tile);
+            return;
+        };
+        let l = self.layout.get();
+        let p = NSEvent::mouseLocation();
+        let from = l.flight_start(large.pixels, self.scale.get(), (p.x, p.y));
+        let local = |r: Rect| ns(Rect::new(r.x - l.screen.x, r.y - l.screen.y, r.w, r.h));
+        let Some(host) = self.sky_view.layer() else { return };
+        tile.setAlphaValue(0.0);
+        self.flights.set(self.flights.get() + 1);
+        let picture = anim::flying_picture(&large.image, local(from), self.scale.get());
+        host.addSublayer(&picture);
+        self.sky.orderFrontRegardless();
+        anim::appear(&picture);
+
+        let id = tile.item().id.clone();
+        // Main-thread-only objects cannot cross into the closure, so the layer
+        // is looked up again by name.
+        picture.setName(Some(&NSString::from_str(&id)));
+        self.pin(3000);
+        later(420, move |app| {
+            app.pin(2600);
+            app.open();
+            let l = app.layout.get();
+            let to = l.first_tile();
+            let to = ns(Rect::new(to.x - l.screen.x, to.y - l.screen.y, to.w, to.h));
+            if let Some(p) = app.flying(&id) {
+                anim::fly(&p, to, layout::TILE_RADIUS);
+            }
+            later(anim::FLIGHT_MS, move |app| app.land(&id));
+        });
+    }
+
+    fn flying(&self, id: &str) -> Option<Retained<CALayer>> {
+        let layers = unsafe { self.sky_view.layer()?.sublayers()? };
+        layers.iter().find(|l| l.name().is_some_and(|n| n.to_string() == id))
+    }
+
+    fn land(&self, id: &str) {
+        if let Some(tile) = self.tile(id) {
+            tile.setAlphaValue(1.0);
+            anim::pop(&tile);
+        }
+        if let Some(p) = self.flying(id) {
+            anim::instantly(|| p.removeFromSuperlayer());
+        }
+        self.flights.set(self.flights.get().saturating_sub(1));
+        if self.flights.get() == 0 {
+            self.sky.orderOut(None);
+        }
+    }
+
+    // MARK: Dragging out
+
+    pub fn drag_out(&self, active: bool) {
+        self.dragging_out.set(active);
+        if !active {
+            self.finish_closing();
+        }
+    }
+
+    // MARK: Menus
+
+    pub fn menu(&self, for_item: Option<&Item>, event: &NSEvent, view: &NSView) {
+        let menu = NSMenu::new(self.mtm);
+        *self.menu_target.borrow_mut() = for_item.map(|i| i.id.clone());
+        if for_item.is_some() {
+            self.add(&menu, "Open", Some(sel!(openItem:)));
+            self.add(&menu, "Copy", Some(sel!(copyItem:)));
+            self.add(&menu, "Show in Finder", Some(sel!(revealItem:)));
+            menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+            self.add(&menu, "Remove from Shelf", Some(sel!(removeItem:)));
+        } else {
+            self.fill_menu(&menu);
+        }
+        self.menu_open.set(true);
+        NSMenu::popUpContextMenu_withEvent_forView(&menu, event, view);
+        self.menu_open.set(false);
+        self.pin(400);
+    }
+
+    fn add(&self, menu: &NSMenu, title: &str, action: Option<objc2::runtime::Sel>) -> Retained<NSMenuItem> {
+        let item = unsafe {
+            menu.addItemWithTitle_action_keyEquivalent(&NSString::from_str(title), action, ns_string!(""))
+        };
+        if action.is_some() {
+            unsafe { item.setTarget(Some(&self.delegate)) };
+        }
+        item
+    }
+
+    pub fn fill_menu(&self, menu: &NSMenu) {
+        let tick = |i: Retained<NSMenuItem>, on: bool| {
+            i.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff })
+        };
+        menu.removeAllItems();
+        if self.folder_blocked.get() {
+            self.add(menu, "Allow Access to Screenshots…", Some(sel!(fixAccess:)));
+            menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        }
+        self.add(menu, "Show Shelf", Some(sel!(showShelf:)));
+        if !self.tiles.borrow().is_empty() {
+            self.add(menu, "Move All to Trash…", Some(sel!(clearShelf:)));
+        }
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        tick(self.add(menu, "Instant Screenshots", Some(sel!(toggleInstant:))), system::instant());
+        if let Some(on) = system::opens_at_login() {
+            tick(self.add(menu, "Open at Login", Some(sel!(toggleLogin:))), on);
+        }
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        self.add(menu, "Show Log File", Some(sel!(showLog:)));
+        self.add(menu, &format!("Version {}", env!("CARGO_PKG_VERSION")), None);
+        self.add(menu, "Quit Notch Shelf", Some(sel!(quit:)));
+    }
+
+    fn target_path(&self) -> Option<PathBuf> {
+        let id = self.menu_target.borrow().clone()?;
+        Some(self.tile(&id)?.path().to_owned())
+    }
+
+    fn set_folder_blocked(&self, blocked: bool) {
+        self.folder_blocked.set(blocked);
+        self.update_hint();
+    }
+}
+
+fn copy_path(root: &Path, item: &Item) -> PathBuf {
+    root.join("Items").join(&item.id).join(&item.name)
+}
+
+/// Runs on the watcher thread.
+fn new_screenshot(root: &Path, src: &Path) {
+    match store::import(root, src, Kind::Screenshot) {
+        Ok(item) => {
+            let path = copy_path(root, &item);
+            let small = system::thumbnail(&path, 480);
+            let large = system::thumbnail(&path, 1600);
+            on_main(move |app| app.fly_in(item, small, large));
+        }
+        Err(e) => log(&format!("could not add a screenshot: {e}")),
+    }
+}
+
+type Image = CFRetained<CGImage>;
