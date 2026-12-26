@@ -206,3 +206,6 @@ _waitpid
 _write
 _writev
 dyld_stub_binder
+__Block_copy
+__Block_release
+__NSConcreteStackBlock

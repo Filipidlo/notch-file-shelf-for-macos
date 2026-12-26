@@ -257,6 +257,7 @@ fn launch(delegate: &Delegate) {
         );
     }
     system::stay_awake_for_events();
+    system::watch_preview_drags();
     system::watch_screenshots();
     app.poll();
     app.discard_used();
@@ -695,6 +696,10 @@ fn copy_path(root: &Path, item: &Item) -> PathBuf {
 /// Runs on the watcher thread.
 fn new_screenshot(root: &Path, src: &Path) {
     if store::is_own_copy(root, src) {
+        return;
+    }
+    if system::placed_by_hand() {
+        log("left a screenshot where it was dropped from the corner preview");
         return;
     }
     match store::import(root, src, Kind::Screenshot) {

@@ -109,6 +109,14 @@ impl Layout {
     }
 }
 
+/// Whether a drag from `from` to `to` picked up the preview macOS shows in the
+/// bottom-right corner after a screenshot. Pushing the preview off the right
+/// edge only dismisses it, so that does not count.
+pub fn is_preview_drag(screen: Rect, from: (f64, f64), to: (f64, f64)) -> bool {
+    let corner = Rect::new(screen.x + screen.w - 340.0, screen.y, 340.0, 260.0);
+    corner.contains(from.0, from.1) && (from.0 - to.0 > 30.0 || to.1 - from.1 > 30.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +141,15 @@ mod tests {
         let l = Layout::new(s, 0.0, None, 24.0);
         assert!(inside(l.notch, s) && inside(l.island, s));
         assert_eq!(l.notch.x + l.notch.w / 2.0, -960.0);
+    }
+
+    #[test]
+    fn preview_drags() {
+        let s = Rect::new(0.0, 0.0, 1512.0, 982.0);
+        assert!(is_preview_drag(s, (1400.0, 80.0), (700.0, 500.0)));
+        assert!(!is_preview_drag(s, (1400.0, 80.0), (1405.0, 82.0)), "a click");
+        assert!(!is_preview_drag(s, (1400.0, 80.0), (1511.0, 85.0)), "a swipe to dismiss");
+        assert!(!is_preview_drag(s, (400.0, 500.0), (700.0, 800.0)), "a drag elsewhere");
     }
 
     #[test]

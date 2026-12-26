@@ -1,6 +1,10 @@
 //! Talking to the rest of macOS.
 use super::{later, new_screenshot, on_main, with_app, Image};
-use crate::watcher::Watcher;
+use crate::{
+    layout::{is_preview_drag, Rect},
+    watcher::Watcher,
+};
+use block2::RcBlock;
 use objc2::{rc::Retained, runtime::AnyClass, MainThreadMarker};
 use objc2_app_kit::*;
 use objc2_core_foundation::*;
@@ -13,6 +17,8 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
+    ptr::NonNull,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -158,6 +164,48 @@ fn is_screenshot(path: &Path) -> bool {
     let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
     let tag = c"com.apple.metadata:kMDItemIsScreenCapture";
     unsafe { libc::getxattr(p.as_ptr(), tag.as_ptr(), std::ptr::null_mut(), 0, 0, 0) > 0 }
+}
+
+/// When the corner preview was last seen being dragged.
+static PREVIEW_DRAG: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Notices the user dragging the corner preview. Nothing marks a file dropped
+/// that way, so the only clue is the drag itself just before the file appears.
+pub fn watch_preview_drags() {
+    let pressed = RcBlock::new(|_: NonNull<NSEvent>| {
+        let p = NSEvent::mouseLocation();
+        follow_drag((p.x, p.y));
+    });
+    let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &pressed);
+    if monitor.is_none() {
+        log("cannot watch for preview drags");
+    }
+    std::mem::forget(monitor);
+}
+
+fn follow_drag(from: (f64, f64)) {
+    later(40, move |app| {
+        if NSEvent::pressedMouseButtons() & 1 == 0 {
+            return;
+        }
+        let p = NSEvent::mouseLocation();
+        let on_any = NSScreen::screens(app.mtm).iter().any(|s| {
+            let f = s.frame();
+            let screen = Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height);
+            is_preview_drag(screen, from, (p.x, p.y))
+        });
+        if on_any {
+            *PREVIEW_DRAG.lock().unwrap() = Some(Instant::now());
+        }
+        follow_drag(from);
+    });
+}
+
+/// Whether a screenshot that just appeared was dropped from the corner preview.
+/// Without previews, such a drag was the user selecting the area to capture.
+pub fn placed_by_hand() -> bool {
+    let recent = PREVIEW_DRAG.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+    recent && !instant()
 }
 
 pub fn watch_screenshots() {
