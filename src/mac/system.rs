@@ -257,10 +257,10 @@ pub fn watch_screenshots() {
     });
 }
 
-/// Describes the full-screen game in front, if there is one.
-pub fn full_screen_game(mtm: MainThreadMarker, screen: Rect) -> Option<String> {
+/// Looks at the app in front. Its identity is only read if it fills the screen.
+pub fn front_app(mtm: MainThreadMarker, screen: Rect) -> Front {
     type Options = NSApplicationPresentationOptions;
-    let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return None };
+    let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return Front::default() };
     let options = NSApplication::sharedApplication(mtm).currentSystemPresentationOptions();
     let mut front = Front {
         native_full_screen: options.contains(Options::FullScreen),
@@ -268,8 +268,8 @@ pub fn full_screen_game(mtm: MainThreadMarker, screen: Rect) -> Option<String> {
         covers_screen: covers(app.processIdentifier(), screen),
         ..Front::default()
     };
-    if !front.native_full_screen && !front.menu_bar_removed && !front.covers_screen {
-        return None;
+    if !front.fills_screen() {
+        return front;
     }
     if let Some(url) = app.bundleURL().or_else(|| app.executableURL()) {
         front.path = url.path().map(|p| p.to_string()).unwrap_or_default();
@@ -285,12 +285,7 @@ pub fn full_screen_game(mtm: MainThreadMarker, screen: Rect) -> Option<String> {
                 .any(|n| n.boolValue());
         }
     }
-    front.hides_island().then(|| {
-        format!(
-            "{} (native {}, no menu bar {}, covers {}, game {})",
-            front.path, front.native_full_screen, front.menu_bar_removed, front.covers_screen, front.is_game()
-        )
-    })
+    front
 }
 
 pub fn mouse_down() -> bool {

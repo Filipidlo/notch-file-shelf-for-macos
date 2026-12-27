@@ -211,3 +211,4 @@ __Block_release
 __NSConcreteStackBlock
 _CGWindowListCopyWindowInfo
 _NSPasteboardNameDrag
+_NSWorkspaceActiveSpaceDidChangeNotification

@@ -274,6 +274,14 @@ fn launch(delegate: &Delegate) {
             None,
         );
     }
+    unsafe {
+        NSWorkspace::sharedWorkspace().notificationCenter().addObserver_selector_name_object(
+            delegate,
+            sel!(spaceChanged:),
+            Some(NSWorkspaceActiveSpaceDidChangeNotification),
+            None,
+        );
+    }
     system::stay_awake_for_events();
     system::watch_drags();
     system::watch_screenshots();
@@ -404,12 +412,12 @@ impl App {
         if !self.hidden.get() && (system::mouse_down() || !self.waiting.borrow().is_empty()) {
             return;
         }
-        let game = system::full_screen_game(self.mtm, self.layout.get().screen);
-        let full = game.is_some();
+        let front = system::front_app(self.mtm, self.layout.get().screen);
+        let full = front.hides_island();
         if full == self.hidden.get() {
             return;
         }
-        log(&game.map_or("showing the island again".into(), |g| format!("hiding the island for {g}")));
+        log(&format!("{} the island: {front:?}", if full { "hiding" } else { "showing" }));
         self.hidden.set(full);
         if full {
             self.generation.set(self.generation.get() + 1);
@@ -435,6 +443,15 @@ impl App {
         if self.layout.get().approach().contains(p.0, p.1) {
             self.pin(500);
             self.open();
+        }
+    }
+
+    /// Another desktop or full-screen app has slid in.
+    pub fn space_changed(&self) {
+        let front = system::front_app(self.mtm, self.layout.get().screen);
+        log(&format!("switched screens, island hidden: {}, {front:?}", self.hidden.get()));
+        if !self.hidden.get() {
+            self.catcher.orderFrontRegardless();
         }
     }
 

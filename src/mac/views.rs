@@ -542,6 +542,10 @@ define_class!(
         fn screens_changed(&self, _n: &NSNotification) {
             with_app(|app| app.place_windows());
         }
+        #[unsafe(method(spaceChanged:))]
+        fn space_changed(&self, _n: &NSNotification) {
+            with_app(|app| app.space_changed());
+        }
         #[unsafe(method(openItem:))]
         fn open_item(&self, _s: Option<&AnyObject>) {
             with_app(|app| if let Some(p) = app.target_path() { system::open(&p) });
