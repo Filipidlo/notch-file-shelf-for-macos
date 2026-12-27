@@ -15,6 +15,7 @@ use objc2_foundation::*;
 use objc2_image_io::*;
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use std::{
+    ffi::{c_char, c_void, CStr},
     fs,
     io::Write,
     os::unix::ffi::OsStrExt,
@@ -260,15 +261,52 @@ fn window_fills(w: &Window, screen: Rect, notch: f64) -> bool {
     (w.x - screen.x).abs() < 1.5 && fills((w.w, w.h), (screen.w, screen.h), notch)
 }
 
-/// Whether the desktop is showing, going by the windows in sight. Which app
-/// macOS calls the front one can lag behind, as after a swipe between screens.
-pub fn on_desktop(screen: Rect, notch: f64) -> bool {
+/// Whether the desktop is showing, and what that is based on, for the log.
+/// Which app macOS calls the front one is no help: it can lag behind, as after
+/// a swipe between screens.
+pub fn on_desktop(screen: Rect, notch: f64) -> (bool, String) {
+    let space = full_screen_space();
     let seen: Vec<_> = windows()
-        .iter()
+        .into_iter()
         .filter(|w| w.x < screen.x + screen.w && w.x + w.w > screen.x)
-        .map(|w| (owner(w.pid), window_fills(w, screen, notch)))
+        .map(|w| (owner(w.pid), window_fills(&w, screen, notch), w))
         .collect();
-    games::on_desktop(&seen)
+    // The Dock is on layer 20 and the menu bar on 24. Apps may keep their own
+    // windows a little above the ordinary layer 0.
+    let apps: Vec<_> =
+        seen.iter().filter(|s| (0..20).contains(&s.2.layer) && s.2.alpha > 0.0).map(|s| (s.0, s.1)).collect();
+    let on = space != Some(true) && games::on_desktop(&apps);
+    (on, format!("full-screen space: {space:?}, windows: {seen:?}"))
+}
+
+/// Asks macOS directly whether a full-screen app's space is showing. There is
+/// no public call for this, so it is looked up by name and may be missing.
+/// `None` also with several displays, where the answer would be ambiguous.
+fn full_screen_space() -> Option<bool> {
+    extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    const FULL_SCREEN: i32 = 4;
+    // SAFETY: both functions have had these signatures since OS X 10.7, and
+    // the array comes with a reference for the caller to release.
+    let displays = unsafe {
+        // RTLD_DEFAULT: everything already loaded.
+        let find = |name: &CStr| dlsym(-2isize as *mut c_void, name.as_ptr());
+        let (connect, copy) = (find(c"CGSMainConnectionID"), find(c"CGSCopyManagedDisplaySpaces"));
+        if connect.is_null() || copy.is_null() {
+            return None;
+        }
+        let connect: extern "C" fn() -> i32 = std::mem::transmute(connect);
+        let copy: extern "C" fn(i32) -> *mut NSArray = std::mem::transmute(copy);
+        Retained::from_raw(copy(connect()))?
+    };
+    if displays.count() != 1 {
+        return None;
+    }
+    let display = displays.objectAtIndex(0).downcast::<NSDictionary>().ok()?;
+    let space = display.objectForKey(ns_string!("Current Space"))?.downcast::<NSDictionary>().ok()?;
+    let kind = space.objectForKey(ns_string!("type"))?.downcast::<NSNumber>().ok()?;
+    Some(kind.intValue() == FULL_SCREEN)
 }
 
 fn owner(pid: i32) -> Owner {
@@ -296,7 +334,10 @@ pub fn front_app(mtm: MainThreadMarker, screen: Rect, notch: f64) -> Front {
     let mut front = Front {
         native_full_screen: options.contains(Options::FullScreen),
         menu_bar_removed: options.contains(Options::HideMenuBar),
-        covers_screen: windows().iter().any(|w| w.pid == pid && window_fills(w, screen, notch)),
+        // A drag's picture also travels in a screen-sized window, on a higher layer.
+        covers_screen: windows()
+            .iter()
+            .any(|w| w.pid == pid && w.layer == 0 && w.alpha > 0.0 && window_fills(w, screen, notch)),
         ..Front::default()
     };
     if !front.fills_screen() {
@@ -323,14 +364,17 @@ pub fn mouse_down() -> bool {
     NSEvent::pressedMouseButtons() & 1 != 0
 }
 
+#[derive(Debug)]
 struct Window {
     pid: i32,
+    layer: i32,
+    alpha: f64,
     x: f64,
     w: f64,
     h: f64,
 }
 
-/// The ordinary windows on the current screen, front to back.
+/// The windows on the current screen, on every layer, front to back.
 fn windows() -> Vec<Window> {
     let which = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(which, 0) else { return Vec::new() };
@@ -340,13 +384,11 @@ fn windows() -> Vec<Window> {
         d.objectForKey(key).and_then(|v| v.downcast::<NSNumber>().ok()).map(|n| n.doubleValue())
     };
     let read = |w: &NSDictionary| {
-        // A drag's picture also travels in a screen-sized window, on a higher layer.
-        if number(w, ns_string!("kCGWindowLayer"))? != 0.0 || number(w, ns_string!("kCGWindowAlpha"))? <= 0.0 {
-            return None;
-        }
         let b = w.objectForKey(ns_string!("kCGWindowBounds"))?.downcast::<NSDictionary>().ok()?;
         Some(Window {
             pid: number(w, ns_string!("kCGWindowOwnerPID"))? as i32,
+            layer: number(w, ns_string!("kCGWindowLayer")).unwrap_or(0.0) as i32,
+            alpha: number(w, ns_string!("kCGWindowAlpha")).unwrap_or(1.0),
             x: number(&b, ns_string!("X"))?,
             w: number(&b, ns_string!("Width"))?,
             h: number(&b, ns_string!("Height"))?,

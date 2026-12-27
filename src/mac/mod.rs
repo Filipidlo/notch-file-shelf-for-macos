@@ -491,6 +491,10 @@ impl App {
     pub fn space_changed(&self) {
         let front = self.front();
         log(&format!("switched screens, island hidden: {}, {front:?}", self.hidden.get()));
+        if look::halo_on_desktop_only() {
+            let l = self.layout.get();
+            log(&system::on_desktop(l.screen, l.notch.h).1);
+        }
         self.note_desktop();
         if !self.hidden.get() {
             self.halo_panel.orderFrontRegardless();
@@ -511,9 +515,12 @@ impl App {
             return;
         }
         let l = self.layout.get();
-        let on = system::on_desktop(l.screen, l.notch.h);
+        let (mut on, why) = system::on_desktop(l.screen, l.notch.h);
+        // The halo has to be seen to be chosen.
+        let choosing = self.settings.get().is_some_and(|w| w.isVisible() && w.isOnActiveSpace());
+        on |= choosing;
         if on != self.on_desktop.replace(on) {
-            log(&format!("on the desktop: {on}"));
+            log(&format!("on the desktop: {on}, choosing: {choosing}, {why}"));
             self.show_halo();
         }
     }

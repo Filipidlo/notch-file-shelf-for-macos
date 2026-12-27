@@ -41,11 +41,9 @@ pub enum Owner {
 }
 
 /// Whether the user is on the desktop, given each window in sight and whether
-/// it fills the screen. This app's own window is Settings, where the halo has
-/// to be seen to be chosen.
+/// it fills the screen.
 pub fn on_desktop(windows: &[(Owner, bool)]) -> bool {
-    windows.iter().any(|w| w.0 == Owner::ThisApp)
-        || !windows.iter().any(|&(owner, fills)| owner == Owner::App || (owner == Owner::Finder && fills))
+    !windows.iter().any(|&(owner, fills)| owner == Owner::App || (owner == Owner::Finder && fills))
 }
 
 /// Whether a window of this size is a full-screen one. Beside a notch macOS
@@ -92,7 +90,7 @@ mod tests {
         assert!(!on_desktop(&[(App, true)]));
         assert!(!on_desktop(&[(Finder, false), (App, false)]));
         assert!(!on_desktop(&[(Finder, true)]));
-        assert!(on_desktop(&[(ThisApp, false), (App, true)]));
+        assert!(on_desktop(&[(ThisApp, false)]));
     }
 
     #[test]
