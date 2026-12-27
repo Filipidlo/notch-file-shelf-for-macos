@@ -22,7 +22,7 @@ On the shelf, double-click an item to open it, click × to remove it, or right-c
 
 1. Unzip `Notch Shelf.zip` and move **Notch Shelf** to Applications.
 2. Open it. macOS blocks it the first time, because the app is not notarized by Apple.
-3. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** (in Czech: **Nastavení systému → Soukromí a zabezpečení → Přesto otevřít**).
+3. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**
 4. Allow access to the Desktop folder, so it can see new screenshots.
 
 To update, quit the old version, replace the app and open the new one. macOS may ask for the same permissions again.
