@@ -7,12 +7,8 @@ pub struct Front {
     pub native_full_screen: bool,
     /// The app has removed the menu bar altogether, as many games do.
     pub menu_bar_removed: bool,
-    /// The menu bar slides in on demand, as it does over full-screen apps.
-    pub menu_bar_tucked: bool,
     /// One of its windows covers the whole screen; see `fills`.
     pub covers_screen: bool,
-    /// It has a window open here, and is neither Finder nor this app.
-    pub has_window: bool,
     pub path: String,
     /// `LSApplicationCategoryType`, such as `public.app-category.strategy-games`.
     pub category: String,
@@ -29,14 +25,27 @@ impl Front {
         self.is_game() && self.fills_screen()
     }
 
-    /// The user is in an app, not on the desktop.
-    pub fn off_desktop(&self) -> bool {
-        self.fills_screen() || self.menu_bar_tucked || self.has_window
-    }
-
     pub fn fills_screen(&self) -> bool {
         self.native_full_screen || self.menu_bar_removed || self.covers_screen
     }
+}
+
+/// Whose window it is, as far as the desktop is concerned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Owner {
+    ThisApp,
+    Finder,
+    App,
+    /// Something without a Dock icon, whose windows may well be invisible.
+    Helper,
+}
+
+/// Whether the user is on the desktop, given each window in sight and whether
+/// it fills the screen. This app's own window is Settings, where the halo has
+/// to be seen to be chosen.
+pub fn on_desktop(windows: &[(Owner, bool)]) -> bool {
+    windows.iter().any(|w| w.0 == Owner::ThisApp)
+        || !windows.iter().any(|&(owner, fills)| owner == Owner::App || (owner == Owner::Finder && fills))
 }
 
 /// Whether a window of this size is a full-screen one. Beside a notch macOS
@@ -60,9 +69,6 @@ mod tests {
             ..Front::default()
         };
         assert!(!claude.hides_island());
-        assert!(claude.off_desktop());
-        assert!(Front { menu_bar_tucked: true, ..Front::default() }.off_desktop());
-        assert!(!Front::default().off_desktop());
         // However macOS describes it, an app that is no game keeps the island.
         let odd = Front { menu_bar_removed: true, covers_screen: true, ..Front::default() };
         assert!(!odd.hides_island());
@@ -79,10 +85,14 @@ mod tests {
     }
 
     #[test]
-    fn an_app_with_a_window_is_not_the_desktop() {
-        let app = Front { has_window: true, ..Front::default() };
-        assert!(app.off_desktop());
-        assert!(!app.hides_island());
+    fn the_desktop_has_no_app_windows() {
+        use Owner::*;
+        assert!(on_desktop(&[]));
+        assert!(on_desktop(&[(Finder, false), (Helper, true)]));
+        assert!(!on_desktop(&[(App, true)]));
+        assert!(!on_desktop(&[(Finder, false), (App, false)]));
+        assert!(!on_desktop(&[(Finder, true)]));
+        assert!(on_desktop(&[(ThisApp, false), (App, true)]));
     }
 
     #[test]

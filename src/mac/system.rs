@@ -1,7 +1,7 @@
 //! Talking to the rest of macOS.
 use super::{later, new_screenshot, on_main, with_app, Image};
 use crate::{
-    games::{fills, Front},
+    games::{self, fills, Front, Owner},
     lang::{t, T},
     layout::{is_preview_drag, Rect},
     watcher::Watcher,
@@ -256,32 +256,47 @@ pub fn watch_screenshots() {
     });
 }
 
+fn window_fills(w: &Window, screen: Rect, notch: f64) -> bool {
+    (w.x - screen.x).abs() < 1.5 && fills((w.w, w.h), (screen.w, screen.h), notch)
+}
+
+/// Whether the desktop is showing, going by the windows in sight. Which app
+/// macOS calls the front one can lag behind, as after a swipe between screens.
+pub fn on_desktop(screen: Rect, notch: f64) -> bool {
+    let seen: Vec<_> = windows()
+        .iter()
+        .filter(|w| w.x < screen.x + screen.w && w.x + w.w > screen.x)
+        .map(|w| (owner(w.pid), window_fills(w, screen, notch)))
+        .collect();
+    games::on_desktop(&seen)
+}
+
+fn owner(pid: i32) -> Owner {
+    if pid == std::process::id() as i32 {
+        return Owner::ThisApp;
+    }
+    let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return Owner::Helper;
+    };
+    if app.bundleIdentifier().is_some_and(|b| b.to_string() == "com.apple.finder") {
+        Owner::Finder
+    } else if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
+        Owner::App
+    } else {
+        Owner::Helper
+    }
+}
+
 /// Looks at the app in front. Its identity is only read if it fills the screen.
 pub fn front_app(mtm: MainThreadMarker, screen: Rect, notch: f64) -> Front {
     type Options = NSApplicationPresentationOptions;
-    let Some(mut app) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return Front::default() };
-    let windows = windows();
-    let us = std::process::id() as i32;
-    let mut pid = app.processIdentifier();
-    // After Settings closes, macOS may go on calling this app the front one.
-    // What the user sees then belongs to the topmost window.
-    if pid == us && !windows.iter().any(|w| w.pid == us) {
-        let Some(top) = windows.first() else { return Front::default() };
-        let Some(owner) = NSRunningApplication::runningApplicationWithProcessIdentifier(top.pid) else {
-            return Front::default();
-        };
-        (app, pid) = (owner, top.pid);
-    }
-    let finder = app.bundleIdentifier().is_some_and(|b| b.to_string() == "com.apple.finder");
+    let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return Front::default() };
     let options = NSApplication::sharedApplication(mtm).currentSystemPresentationOptions();
+    let pid = app.processIdentifier();
     let mut front = Front {
         native_full_screen: options.contains(Options::FullScreen),
         menu_bar_removed: options.contains(Options::HideMenuBar),
-        menu_bar_tucked: options.contains(Options::AutoHideMenuBar),
-        covers_screen: windows.iter().any(|w| {
-            w.pid == pid && (w.x - screen.x).abs() < 1.5 && fills((w.w, w.h), (screen.w, screen.h), notch)
-        }),
-        has_window: pid != us && !finder && windows.iter().any(|w| w.pid == pid),
+        covers_screen: windows().iter().any(|w| w.pid == pid && window_fills(w, screen, notch)),
         ..Front::default()
     };
     if !front.fills_screen() {

@@ -69,6 +69,7 @@ pub struct App {
 
     /// The glow sits behind the island and follows its outline.
     halo_panel: Retained<NSPanel>,
+    halo_view: Retained<NSView>,
     halo: Retained<CAShapeLayer>,
     catcher: Retained<NSPanel>,
     shelf: Retained<NSPanel>,
@@ -103,8 +104,7 @@ pub struct App {
     hidden: Cell<bool>,
     ticks: Cell<u32>,
     settings: OnceCell<Retained<NSWindow>>,
-    /// A full-screen app is showing instead of a desktop.
-    off_desktop: Cell<bool>,
+    on_desktop: Cell<bool>,
 }
 
 pub fn run() {
@@ -244,6 +244,7 @@ fn launch(delegate: &Delegate) {
         layout: Cell::new(Layout::new(Rect::new(0.0, 0.0, 1440.0, 900.0), 0.0, None, 24.0)),
         scale: Cell::new(2.0),
         halo_panel,
+        halo_view,
         halo,
         catcher,
         shelf,
@@ -274,7 +275,7 @@ fn launch(delegate: &Delegate) {
         hidden: Cell::new(false),
         ticks: Cell::new(0),
         settings: OnceCell::new(),
-        off_desktop: Cell::new(false),
+        on_desktop: Cell::new(true),
     }));
     APP.with(|a| {
         let _ = a.set(app);
@@ -288,6 +289,7 @@ fn launch(delegate: &Delegate) {
     }
     app.arrange(false);
     app.restyle();
+    app.halo_panel.orderFrontRegardless();
     app.catcher.orderFrontRegardless();
     app.load_thumbnails(items);
 
@@ -447,7 +449,7 @@ impl App {
             return;
         }
         let front = self.front();
-        self.note_desktop(&front);
+        self.note_desktop();
         let full = front.hides_island();
         if full == self.hidden.get() {
             return;
@@ -472,8 +474,8 @@ impl App {
                 self.finish_closing();
             }
         } else {
+            self.halo_panel.orderFrontRegardless();
             self.catcher.orderFrontRegardless();
-            self.show_halo();
         }
     }
 
@@ -489,10 +491,13 @@ impl App {
     pub fn space_changed(&self) {
         let front = self.front();
         log(&format!("switched screens, island hidden: {}, {front:?}", self.hidden.get()));
-        self.off_desktop.set(front.off_desktop());
+        self.note_desktop();
         if !self.hidden.get() {
+            self.halo_panel.orderFrontRegardless();
             self.catcher.orderFrontRegardless();
-            self.show_halo();
+            if self.state.get() != State::Closed {
+                self.shelf.orderFrontRegardless();
+            }
         }
     }
 
@@ -501,12 +506,14 @@ impl App {
         system::front_app(self.mtm, l.screen, l.notch.h)
     }
 
-    fn note_desktop(&self, front: &Front) {
-        let off = front.off_desktop();
-        if off != self.off_desktop.replace(off) {
-            if look::halo_on_desktop_only() {
-                log(&format!("on the desktop: {}, {front:?}", !off));
-            }
+    fn note_desktop(&self) {
+        if !look::halo_on_desktop_only() {
+            return;
+        }
+        let l = self.layout.get();
+        let on = system::on_desktop(l.screen, l.notch.h);
+        if on != self.on_desktop.replace(on) {
+            log(&format!("on the desktop: {on}"));
             self.show_halo();
         }
     }
@@ -514,21 +521,21 @@ impl App {
     // MARK: Look
 
     fn show_halo(&self) {
-        let away = self.hidden.get() || (look::halo_on_desktop_only() && self.off_desktop.get());
-        let Some(color) = look::halo().filter(|_| !away) else {
-            self.halo_panel.orderOut(None);
-            return;
-        };
+        // The window itself stays: only what it draws comes and goes.
+        let here = self.on_desktop.get() || !look::halo_on_desktop_only();
+        let color = look::halo().filter(|_| here);
+        self.halo_view.setHidden(color.is_none());
+        let Some(color) = color else { return };
         let color = look::color(color).CGColor();
         anim::instantly(|| {
             self.halo.setStrokeColor(Some(&color));
             self.halo.setShadowColor(Some(&color));
         });
-        self.halo_panel.orderFrontRegardless();
     }
 
     pub fn set_halo_on_desktop_only(&self, only: bool) {
         look::set_halo_on_desktop_only(only);
+        self.note_desktop();
         self.show_halo();
     }
 

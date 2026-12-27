@@ -1,5 +1,6 @@
-//! The Settings window. While it is open the app shows in the Dock like any
-//! other; closing it puts the app back behind the notch.
+//! The Settings window. The app deliberately does not enter the Dock while it
+//! is open: macOS lets only apps without a Dock icon show new windows over
+//! other apps' full-screen spaces, and the island has to work there.
 use super::{look, system, views::Swatch, App};
 use crate::lang::{t, Lang, HALOS, T};
 use objc2::{rc::Retained, runtime::{AnyObject, ProtocolObject}, sel, MainThreadMarker, MainThreadOnly};
@@ -19,7 +20,6 @@ fn at(x: f64, top: f64, w: f64, h: f64) -> NSRect {
 pub fn show(app: &App) {
     let mtm = app.mtm;
     let ns_app = NSApplication::sharedApplication(mtm);
-    ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let window = app.settings.get_or_init(|| {
         let w = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -49,7 +49,8 @@ pub fn closed(mtm: MainThreadMarker) {
     if NSColorPanel::sharedColorPanelExists(mtm) {
         NSColorPanel::sharedColorPanel(mtm).orderOut(None);
     }
-    NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    // Hands the keyboard back to the app the user was in.
+    NSApplication::sharedApplication(mtm).deactivate();
 }
 
 /// Rebuilds the contents, so that every text is in the current language.
@@ -204,7 +205,7 @@ fn act(control: &NSControl, target: &AnyObject, action: objc2::runtime::Sel) {
     }
 }
 
-/// The menu at the top of the screen while the window is open.
+/// Never seen without a Dock icon, but it makes ⌘W and ⌘Q work.
 fn main_menu(app: &App) {
     let mtm = app.mtm;
     let bar = NSMenu::new(mtm);
