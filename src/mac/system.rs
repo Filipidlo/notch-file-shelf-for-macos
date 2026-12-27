@@ -279,34 +279,64 @@ pub fn on_desktop(screen: Rect, notch: f64) -> (bool, String) {
     (on, format!("full-screen space: {space:?}, windows: {seen:?}"))
 }
 
-/// Asks macOS directly whether a full-screen app's space is showing. There is
-/// no public call for this, so it is looked up by name and may be missing.
-/// `None` also with several displays, where the answer would be ambiguous.
-fn full_screen_space() -> Option<bool> {
+/// A private macOS function, looked up by name since it may be missing.
+fn private(name: &CStr) -> Option<NonNull<c_void>> {
     extern "C" {
         fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     }
-    const FULL_SCREEN: i32 = 4;
-    // SAFETY: both functions have had these signatures since OS X 10.7, and
-    // the array comes with a reference for the caller to release.
+    // SAFETY: the handle is RTLD_DEFAULT, meaning everything already loaded.
+    NonNull::new(unsafe { dlsym(-2isize as *mut c_void, name.as_ptr()) })
+}
+
+fn connection() -> Option<i32> {
+    // SAFETY: the signature since OS X 10.7.
+    let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(private(c"CGSMainConnectionID")?) };
+    Some(f())
+}
+
+/// The id and type of the space in view. `None` also with several displays,
+/// where the answer would be ambiguous.
+fn current_space() -> Option<(Retained<NSNumber>, i32)> {
+    // SAFETY: the signature since OS X 10.7; the caller releases the array.
     let displays = unsafe {
-        // RTLD_DEFAULT: everything already loaded.
-        let find = |name: &CStr| dlsym(-2isize as *mut c_void, name.as_ptr());
-        let (connect, copy) = (find(c"CGSMainConnectionID"), find(c"CGSCopyManagedDisplaySpaces"));
-        if connect.is_null() || copy.is_null() {
-            return None;
-        }
-        let connect: extern "C" fn() -> i32 = std::mem::transmute(connect);
-        let copy: extern "C" fn(i32) -> *mut NSArray = std::mem::transmute(copy);
-        Retained::from_raw(copy(connect()))?
+        let copy: extern "C" fn(i32) -> *mut NSArray =
+            std::mem::transmute(private(c"CGSCopyManagedDisplaySpaces")?);
+        Retained::from_raw(copy(connection()?))?
     };
     if displays.count() != 1 {
         return None;
     }
     let display = displays.objectAtIndex(0).downcast::<NSDictionary>().ok()?;
     let space = display.objectForKey(ns_string!("Current Space"))?.downcast::<NSDictionary>().ok()?;
-    let kind = space.objectForKey(ns_string!("type"))?.downcast::<NSNumber>().ok()?;
-    Some(kind.intValue() == FULL_SCREEN)
+    let number = |key| space.objectForKey(key)?.downcast::<NSNumber>().ok();
+    Some((number(ns_string!("id64"))?, number(ns_string!("type"))?.intValue()))
+}
+
+/// Asks macOS directly whether a full-screen app's space is showing.
+fn full_screen_space() -> Option<bool> {
+    const FULL_SCREEN: i32 = 4;
+    current_space().map(|(_, kind)| kind == FULL_SCREEN)
+}
+
+/// Whether macOS is really showing this window on the space in view.
+pub fn in_sight(window: &NSWindow) -> bool {
+    windows().iter().any(|w| w.id as isize == window.windowNumber())
+}
+
+/// Puts windows of this app on the space in view by hand.
+pub fn add_to_current_space(ours: &[&NSWindow]) -> bool {
+    let (Some(add), Some(connection), Some((space, _))) =
+        (private(c"CGSAddWindowsToSpaces"), connection(), current_space())
+    else {
+        return false;
+    };
+    let ids: Vec<_> = ours.iter().map(|w| NSNumber::new_isize(w.windowNumber())).collect();
+    // SAFETY: the signature since OS X 10.8; it only reads the arrays.
+    unsafe {
+        let add: extern "C" fn(i32, *const NSArray<NSNumber>, *const NSArray<NSNumber>) = std::mem::transmute(add);
+        add(connection, &*NSArray::from_retained_slice(&ids), &*NSArray::from_retained_slice(&[space]));
+    }
+    true
 }
 
 fn owner(pid: i32) -> Owner {
@@ -366,6 +396,7 @@ pub fn mouse_down() -> bool {
 
 #[derive(Debug)]
 struct Window {
+    id: i32,
     pid: i32,
     layer: i32,
     alpha: f64,
@@ -386,6 +417,7 @@ fn windows() -> Vec<Window> {
     let read = |w: &NSDictionary| {
         let b = w.objectForKey(ns_string!("kCGWindowBounds"))?.downcast::<NSDictionary>().ok()?;
         Some(Window {
+            id: number(w, ns_string!("kCGWindowNumber"))? as i32,
             pid: number(w, ns_string!("kCGWindowOwnerPID"))? as i32,
             layer: number(w, ns_string!("kCGWindowLayer")).unwrap_or(0.0) as i32,
             alpha: number(w, ns_string!("kCGWindowAlpha")).unwrap_or(1.0),

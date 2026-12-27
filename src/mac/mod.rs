@@ -105,6 +105,8 @@ pub struct App {
     ticks: Cell<u32>,
     settings: OnceCell<Retained<NSWindow>>,
     on_desktop: Cell<bool>,
+    /// How many checks in a row have not found the island on screen.
+    missing: Cell<u32>,
 }
 
 pub fn run() {
@@ -276,6 +278,7 @@ fn launch(delegate: &Delegate) {
         ticks: Cell::new(0),
         settings: OnceCell::new(),
         on_desktop: Cell::new(true),
+        missing: Cell::new(0),
     }));
     APP.with(|a| {
         let _ = a.set(app);
@@ -289,8 +292,8 @@ fn launch(delegate: &Delegate) {
     }
     app.arrange(false);
     app.restyle();
-    app.halo_panel.orderFrontRegardless();
-    app.catcher.orderFrontRegardless();
+    app.island.setHidden(true);
+    app.raise();
     app.load_thumbnails(items);
 
     unsafe {
@@ -376,7 +379,7 @@ impl App {
         self.generation.set(self.generation.get() + 1);
         self.ticks_outside.set(0);
         self.update_hint();
-        self.shelf.orderFrontRegardless();
+        self.island.setHidden(false);
         for shape in [&self.mask, &self.halo] {
             anim::morph(shape, &anim::island_path(&self.layout.get(), true), true);
         }
@@ -406,7 +409,10 @@ impl App {
         // The window a drag started from has to outlive the drag.
         if self.state.get() == State::Closing && !self.dragging_out.get() {
             self.state.set(State::Closed);
-            self.shelf.orderOut(None);
+            // The window stays, with nothing in it: clicks go through to
+            // whatever is below. Once Settings has been open, macOS may refuse
+            // to bring a window back over another app's full-screen space.
+            self.island.setHidden(true);
             self.set_scroll(0.0);
         }
     }
@@ -452,6 +458,7 @@ impl App {
         self.note_desktop();
         let full = front.hides_island();
         if full == self.hidden.get() {
+            self.check_in_sight();
             return;
         }
         log(&format!("{} the island: {front:?}", if full { "hiding" } else { "showing" }));
@@ -473,9 +480,9 @@ impl App {
                 });
                 self.finish_closing();
             }
+            self.shelf.orderOut(None);
         } else {
-            self.halo_panel.orderFrontRegardless();
-            self.catcher.orderFrontRegardless();
+            self.raise();
         }
     }
 
@@ -484,6 +491,46 @@ impl App {
         if self.layout.get().approach().contains(p.0, p.1) {
             self.pin(500);
             self.open();
+        }
+    }
+
+    fn raise(&self) {
+        for p in [&self.halo_panel, &self.catcher, &self.shelf] {
+            p.orderFrontRegardless();
+        }
+    }
+
+    /// Makes sure the island is on the space in view, and brings it back if
+    /// macOS has left it behind.
+    fn check_in_sight(&self) {
+        if self.hidden.get() || system::in_sight(&self.shelf) {
+            if self.missing.replace(0) > 1 {
+                log("the island is back");
+            }
+            return;
+        }
+        // Once can be a swipe between spaces still under way.
+        let times = self.missing.get() + 1;
+        self.missing.set(times);
+        let ours = [&self.halo_panel, &self.catcher, &self.shelf];
+        match times {
+            2 => {
+                log("the island is missing here, placing it again");
+                for p in ours {
+                    let wanted = p.collectionBehavior();
+                    p.setCollectionBehavior(NSWindowCollectionBehavior::empty());
+                    p.setCollectionBehavior(wanted);
+                }
+                self.raise();
+            }
+            4 => {
+                let done = system::add_to_current_space(&ours.map(|p| -> &NSWindow { p }));
+                log(&format!("the island is still missing, adding it by hand: {done}"));
+                self.raise();
+            }
+            // Then start over, but not so often that it gets in the way.
+            20.. => self.missing.set(0),
+            _ => {}
         }
     }
 
@@ -497,11 +544,7 @@ impl App {
         }
         self.note_desktop();
         if !self.hidden.get() {
-            self.halo_panel.orderFrontRegardless();
-            self.catcher.orderFrontRegardless();
-            if self.state.get() != State::Closed {
-                self.shelf.orderFrontRegardless();
-            }
+            self.raise();
         }
     }
 
@@ -816,7 +859,7 @@ impl App {
         self.state.set(State::Closing);
         let gen = self.generation.get() + 1;
         self.generation.set(gen);
-        self.shelf.orderFrontRegardless();
+        self.island.setHidden(false);
         for shape in [&self.mask, &self.halo] {
             anim::swell(shape, &self.layout.get());
         }
