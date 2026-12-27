@@ -1,6 +1,7 @@
 //! Talking to the rest of macOS.
 use super::{later, new_screenshot, on_main, with_app, Image};
 use crate::{
+    games::Front,
     layout::{is_preview_drag, Rect},
     watcher::Watcher,
 };
@@ -170,35 +171,49 @@ fn is_screenshot(path: &Path) -> bool {
 /// When the corner preview was last seen being dragged.
 static PREVIEW_DRAG: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Notices the user dragging the corner preview. Nothing marks a file dropped
-/// that way, so the only clue is the drag itself just before the file appears.
-pub fn watch_preview_drags() {
+/// Follows drags in other apps, for two reasons: to open the island early for
+/// files, and to notice the corner preview being dragged. Nothing marks a file
+/// dropped from that preview, so the drag just before it is the only clue.
+pub fn watch_drags() {
     let pressed = RcBlock::new(|_: NonNull<NSEvent>| {
         let p = NSEvent::mouseLocation();
-        follow_drag((p.x, p.y));
+        follow_drag((p.x, p.y), drag_board().changeCount());
     });
     let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &pressed);
     if monitor.is_none() {
-        log("cannot watch for preview drags");
+        log("cannot follow drags");
     }
     std::mem::forget(monitor);
 }
 
-fn follow_drag(from: (f64, f64)) {
+fn drag_board() -> Retained<NSPasteboard> {
+    NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag })
+}
+
+/// `before` is the drag pasteboard's change count from when the button went
+/// down; it only moves on once a real drag with contents begins.
+fn follow_drag(from: (f64, f64), before: isize) {
     later(40, move |app| {
         if NSEvent::pressedMouseButtons() & 1 == 0 {
             return;
         }
         let p = NSEvent::mouseLocation();
-        let on_any = NSScreen::screens(app.mtm).iter().any(|s| {
+        let p = (p.x, p.y);
+        let preview = NSScreen::screens(app.mtm).iter().any(|s| {
             let f = s.frame();
-            let screen = Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height);
-            is_preview_drag(screen, from, (p.x, p.y))
+            is_preview_drag(Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height), from, p)
         });
-        if on_any {
+        if preview {
             *PREVIEW_DRAG.lock().unwrap() = Some(Instant::now());
         }
-        follow_drag(from);
+        let board = drag_board();
+        if board.changeCount() != before {
+            let files = NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]);
+            if board.availableTypeFromArray(&files).is_some() {
+                app.file_drag_at(p);
+            }
+        }
+        follow_drag(from, before);
     });
 }
 
@@ -242,15 +257,38 @@ pub fn watch_screenshots() {
     });
 }
 
-/// Either the front app hides the menu bar, as full-screen apps do, or an
-/// ordinary window covers the whole screen, as games in a borderless window do.
-pub fn something_is_full_screen(mtm: MainThreadMarker, screen: Rect) -> bool {
-    let hiding = NSApplicationPresentationOptions::FullScreen
-        | NSApplicationPresentationOptions::HideMenuBar
-        | NSApplicationPresentationOptions::AutoHideMenuBar;
-    if NSApplication::sharedApplication(mtm).currentSystemPresentationOptions().intersects(hiding) {
-        return true;
+pub fn game_is_full_screen(mtm: MainThreadMarker, screen: Rect) -> bool {
+    type Options = NSApplicationPresentationOptions;
+    let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return false };
+    let options = NSApplication::sharedApplication(mtm).currentSystemPresentationOptions();
+    let mut front = Front {
+        native_full_screen: options.contains(Options::FullScreen),
+        menu_bar_removed: options.contains(Options::HideMenuBar),
+        covers_screen: covers(app.processIdentifier(), screen),
+        ..Front::default()
+    };
+    if !front.native_full_screen && !front.menu_bar_removed && !front.covers_screen {
+        return false;
     }
+    if let Some(url) = app.bundleURL().or_else(|| app.executableURL()) {
+        front.path = url.path().map(|p| p.to_string()).unwrap_or_default();
+        if let Some(bundle) = NSBundle::bundleWithURL(&url) {
+            let value = |key| bundle.objectForInfoDictionaryKey(key);
+            front.category = value(ns_string!("LSApplicationCategoryType"))
+                .and_then(|v| v.downcast::<NSString>().ok())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            front.game_mode = [ns_string!("LSSupportsGameMode"), ns_string!("GCSupportsGameMode")]
+                .into_iter()
+                .filter_map(|k| value(k)?.downcast::<NSNumber>().ok())
+                .any(|n| n.boolValue());
+        }
+    }
+    front.hides_island()
+}
+
+/// Whether an ordinary window of process `pid` covers the whole screen.
+fn covers(pid: i32, screen: Rect) -> bool {
     let which = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(which, 0) else { return false };
     // SAFETY: CFArray and NSArray are the same object to the system.
@@ -261,7 +299,8 @@ pub fn something_is_full_screen(mtm: MainThreadMarker, screen: Rect) -> bool {
     windows.iter().filter_map(|w| w.downcast::<NSDictionary>().ok()).any(|w| {
         let bounds = w.objectForKey(ns_string!("kCGWindowBounds")).and_then(|b| b.downcast::<NSDictionary>().ok());
         let Some(b) = bounds else { return false };
-        number(&w, ns_string!("kCGWindowLayer")) == Some(0.0)
+        number(&w, ns_string!("kCGWindowOwnerPID")) == Some(pid as f64)
+            && number(&w, ns_string!("kCGWindowLayer")).is_some_and(|l| l >= 0.0)
             && number(&w, ns_string!("kCGWindowAlpha")).is_some_and(|a| a > 0.0)
             && number(&b, ns_string!("X")).is_some_and(|x| (x - screen.x).abs() < 1.5)
             && number(&b, ns_string!("Width")).is_some_and(|v| v >= screen.w - 1.0)

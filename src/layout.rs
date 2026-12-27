@@ -71,6 +71,13 @@ impl Layout {
         Layout { screen, notch, panel, island, clip }
     }
 
+    /// Where a dragged file makes the island open early, so that it can be
+    /// dropped without touching the top edge, which opens Mission Control.
+    pub fn approach(&self) -> Rect {
+        let below = 110.0;
+        Rect::new(self.island.x, self.island.y - below, self.island.w, self.island.h + below)
+    }
+
     pub fn strip_width(&self, count: usize) -> f64 {
         (count as f64 * (TILE_W + GAP) - GAP).max(self.clip.w)
     }
@@ -141,6 +148,14 @@ mod tests {
         let l = Layout::new(s, 0.0, None, 24.0);
         assert!(inside(l.notch, s) && inside(l.island, s));
         assert_eq!(l.notch.x + l.notch.w / 2.0, -960.0);
+    }
+
+    #[test]
+    fn island_opens_before_a_drag_reaches_it() {
+        let l = Layout::new(Rect::new(0.0, 0.0, 1512.0, 982.0), 32.0, Some((663.5, 663.5)), 32.0);
+        assert!(inside(l.island, l.approach()));
+        assert!(l.approach().contains(756.0, l.island.y - 100.0));
+        assert!(!l.approach().contains(756.0, 491.0), "the middle of the screen");
     }
 
     #[test]

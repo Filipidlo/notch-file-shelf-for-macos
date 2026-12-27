@@ -210,3 +210,4 @@ __Block_copy
 __Block_release
 __NSConcreteStackBlock
 _CGWindowListCopyWindowInfo
+_NSPasteboardNameDrag

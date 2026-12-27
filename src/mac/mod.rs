@@ -125,6 +125,7 @@ fn panel(mtm: MainThreadMarker, level: NSWindowLevel) -> Retained<NSPanel> {
     p.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
     p
@@ -274,7 +275,7 @@ fn launch(delegate: &Delegate) {
         );
     }
     system::stay_awake_for_events();
-    system::watch_preview_drags();
+    system::watch_drags();
     system::watch_screenshots();
     app.poll();
     app.discard_used();
@@ -395,9 +396,9 @@ impl App {
         later(ms, |app| app.poll());
     }
 
-    /// Hides the island while a game, video or any app is full screen.
+    /// Hides the island while a game is full screen. Other apps keep it.
     fn make_way(&self) {
-        let full = system::something_is_full_screen(self.mtm, self.layout.get().screen);
+        let full = system::game_is_full_screen(self.mtm, self.layout.get().screen);
         if full == self.hidden.get() {
             return;
         }
@@ -418,6 +419,14 @@ impl App {
             }
         } else {
             self.catcher.orderFrontRegardless();
+        }
+    }
+
+    /// A file is being dragged and the pointer is at `p`.
+    fn file_drag_at(&self, p: (f64, f64)) {
+        if self.layout.get().approach().contains(p.0, p.1) {
+            self.pin(500);
+            self.open();
         }
     }
 
