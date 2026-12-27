@@ -7,6 +7,7 @@ mod system;
 mod views;
 
 use crate::{
+    games::Front,
     lang::{t, Rgb, T},
     layout::{self, Layout, Rect},
     store::{self, Item, Kind, Store},
@@ -445,8 +446,8 @@ impl App {
         if !self.hidden.get() && (system::mouse_down() || !self.waiting.borrow().is_empty()) {
             return;
         }
-        let front = system::front_app(self.mtm, self.layout.get().screen);
-        self.note_desktop(front.off_desktop());
+        let front = self.front();
+        self.note_desktop(&front);
         let full = front.hides_island();
         if full == self.hidden.get() {
             return;
@@ -486,7 +487,7 @@ impl App {
 
     /// Another desktop or full-screen app has slid in.
     pub fn space_changed(&self) {
-        let front = system::front_app(self.mtm, self.layout.get().screen);
+        let front = self.front();
         log(&format!("switched screens, island hidden: {}, {front:?}", self.hidden.get()));
         self.off_desktop.set(front.off_desktop());
         if !self.hidden.get() {
@@ -495,8 +496,17 @@ impl App {
         }
     }
 
-    fn note_desktop(&self, off: bool) {
+    fn front(&self) -> Front {
+        let l = self.layout.get();
+        system::front_app(self.mtm, l.screen, l.notch.h)
+    }
+
+    fn note_desktop(&self, front: &Front) {
+        let off = front.off_desktop();
         if off != self.off_desktop.replace(off) {
+            if look::halo_on_desktop_only() {
+                log(&format!("on the desktop: {}, {front:?}", !off));
+            }
             self.show_halo();
         }
     }

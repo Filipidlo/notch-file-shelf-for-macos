@@ -9,8 +9,10 @@ pub struct Front {
     pub menu_bar_removed: bool,
     /// The menu bar slides in on demand, as it does over full-screen apps.
     pub menu_bar_tucked: bool,
-    /// One of its windows covers the whole screen, menu bar included.
+    /// One of its windows covers the whole screen; see `fills`.
     pub covers_screen: bool,
+    /// It has a window open here, and is neither Finder nor this app.
+    pub has_window: bool,
     pub path: String,
     /// `LSApplicationCategoryType`, such as `public.app-category.strategy-games`.
     pub category: String,
@@ -27,14 +29,20 @@ impl Front {
         self.is_game() && self.fills_screen()
     }
 
-    /// A full-screen app rather than a desktop, with or without windows on it.
+    /// The user is in an app, not on the desktop.
     pub fn off_desktop(&self) -> bool {
-        self.fills_screen() || self.menu_bar_tucked
+        self.fills_screen() || self.menu_bar_tucked || self.has_window
     }
 
     pub fn fills_screen(&self) -> bool {
         self.native_full_screen || self.menu_bar_removed || self.covers_screen
     }
+}
+
+/// Whether a window of this size is a full-screen one. Beside a notch macOS
+/// leaves a black strip `notch` high above full-screen windows.
+pub fn fills(window: (f64, f64), screen: (f64, f64), notch: f64) -> bool {
+    window.0 >= screen.0 - 1.0 && window.1 >= screen.1 - notch - 2.0
 }
 
 #[cfg(test)]
@@ -58,6 +66,23 @@ mod tests {
         // However macOS describes it, an app that is no game keeps the island.
         let odd = Front { menu_bar_removed: true, covers_screen: true, ..Front::default() };
         assert!(!odd.hides_island());
+    }
+
+    #[test]
+    fn full_screen_windows_stop_below_the_notch() {
+        let screen = (1512.0, 982.0);
+        assert!(fills((1512.0, 982.0), screen, 32.0));
+        assert!(fills((1512.0, 950.0), screen, 32.0));
+        // Zoomed on a desktop, above the Dock.
+        assert!(!fills((1512.0, 870.0), screen, 32.0));
+        assert!(!fills((756.0, 950.0), screen, 32.0));
+    }
+
+    #[test]
+    fn an_app_with_a_window_is_not_the_desktop() {
+        let app = Front { has_window: true, ..Front::default() };
+        assert!(app.off_desktop());
+        assert!(!app.hides_island());
     }
 
     #[test]

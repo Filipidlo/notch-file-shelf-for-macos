@@ -1,7 +1,7 @@
 //! Talking to the rest of macOS.
 use super::{later, new_screenshot, on_main, with_app, Image};
 use crate::{
-    games::Front,
+    games::{fills, Front},
     lang::{t, T},
     layout::{is_preview_drag, Rect},
     watcher::Watcher,
@@ -257,15 +257,31 @@ pub fn watch_screenshots() {
 }
 
 /// Looks at the app in front. Its identity is only read if it fills the screen.
-pub fn front_app(mtm: MainThreadMarker, screen: Rect) -> Front {
+pub fn front_app(mtm: MainThreadMarker, screen: Rect, notch: f64) -> Front {
     type Options = NSApplicationPresentationOptions;
-    let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return Front::default() };
+    let Some(mut app) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return Front::default() };
+    let windows = windows();
+    let us = std::process::id() as i32;
+    let mut pid = app.processIdentifier();
+    // After Settings closes, macOS may go on calling this app the front one.
+    // What the user sees then belongs to the topmost window.
+    if pid == us && !windows.iter().any(|w| w.pid == us) {
+        let Some(top) = windows.first() else { return Front::default() };
+        let Some(owner) = NSRunningApplication::runningApplicationWithProcessIdentifier(top.pid) else {
+            return Front::default();
+        };
+        (app, pid) = (owner, top.pid);
+    }
+    let finder = app.bundleIdentifier().is_some_and(|b| b.to_string() == "com.apple.finder");
     let options = NSApplication::sharedApplication(mtm).currentSystemPresentationOptions();
     let mut front = Front {
         native_full_screen: options.contains(Options::FullScreen),
         menu_bar_removed: options.contains(Options::HideMenuBar),
         menu_bar_tucked: options.contains(Options::AutoHideMenuBar),
-        covers_screen: covers(app.processIdentifier(), screen),
+        covers_screen: windows.iter().any(|w| {
+            w.pid == pid && (w.x - screen.x).abs() < 1.5 && fills((w.w, w.h), (screen.w, screen.h), notch)
+        }),
+        has_window: pid != us && !finder && windows.iter().any(|w| w.pid == pid),
         ..Front::default()
     };
     if !front.fills_screen() {
@@ -292,27 +308,40 @@ pub fn mouse_down() -> bool {
     NSEvent::pressedMouseButtons() & 1 != 0
 }
 
-/// Whether an ordinary window of process `pid` covers the whole screen.
-fn covers(pid: i32, screen: Rect) -> bool {
+struct Window {
+    pid: i32,
+    x: f64,
+    w: f64,
+    h: f64,
+}
+
+/// The ordinary windows on the current screen, front to back.
+fn windows() -> Vec<Window> {
     let which = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let Some(list) = CGWindowListCopyWindowInfo(which, 0) else { return false };
+    let Some(list) = CGWindowListCopyWindowInfo(which, 0) else { return Vec::new() };
     // SAFETY: CFArray and NSArray are the same object to the system.
-    let windows = unsafe { &*(&*list as *const CFArray).cast::<NSArray>() };
+    let list = unsafe { &*(&*list as *const CFArray).cast::<NSArray>() };
     let number = |d: &NSDictionary, key: &NSString| {
         d.objectForKey(key).and_then(|v| v.downcast::<NSNumber>().ok()).map(|n| n.doubleValue())
     };
-    windows.iter().filter_map(|w| w.downcast::<NSDictionary>().ok()).any(|w| {
-        let bounds = w.objectForKey(ns_string!("kCGWindowBounds")).and_then(|b| b.downcast::<NSDictionary>().ok());
-        let Some(b) = bounds else { return false };
-        number(&w, ns_string!("kCGWindowOwnerPID")) == Some(pid as f64)
-            // Ordinary windows only: a drag's picture also travels in a
-            // screen-sized window, on a higher layer.
-            && number(&w, ns_string!("kCGWindowLayer")) == Some(0.0)
-            && number(&w, ns_string!("kCGWindowAlpha")).is_some_and(|a| a > 0.0)
-            && number(&b, ns_string!("X")).is_some_and(|x| (x - screen.x).abs() < 1.5)
-            && number(&b, ns_string!("Width")).is_some_and(|v| v >= screen.w - 1.0)
-            && number(&b, ns_string!("Height")).is_some_and(|v| v >= screen.h - 1.0)
-    })
+    let read = |w: &NSDictionary| {
+        // A drag's picture also travels in a screen-sized window, on a higher layer.
+        if number(w, ns_string!("kCGWindowLayer"))? != 0.0 || number(w, ns_string!("kCGWindowAlpha"))? <= 0.0 {
+            return None;
+        }
+        let b = w.objectForKey(ns_string!("kCGWindowBounds"))?.downcast::<NSDictionary>().ok()?;
+        Some(Window {
+            pid: number(w, ns_string!("kCGWindowOwnerPID"))? as i32,
+            x: number(&b, ns_string!("X"))?,
+            w: number(&b, ns_string!("Width"))?,
+            h: number(&b, ns_string!("Height"))?,
+        })
+    };
+    list.iter()
+        .filter_map(|w| read(&*w.downcast::<NSDictionary>().ok()?))
+        // Some apps keep tiny helper windows around.
+        .filter(|w| w.w >= 150.0 && w.h >= 100.0)
+        .collect()
 }
 
 pub fn open_privacy_settings() {
