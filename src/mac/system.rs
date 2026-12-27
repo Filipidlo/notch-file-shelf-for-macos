@@ -264,6 +264,7 @@ pub fn front_app(mtm: MainThreadMarker, screen: Rect) -> Front {
     let mut front = Front {
         native_full_screen: options.contains(Options::FullScreen),
         menu_bar_removed: options.contains(Options::HideMenuBar),
+        menu_bar_tucked: options.contains(Options::AutoHideMenuBar),
         covers_screen: covers(app.processIdentifier(), screen),
         ..Front::default()
     };

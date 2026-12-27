@@ -7,6 +7,8 @@ pub struct Front {
     pub native_full_screen: bool,
     /// The app has removed the menu bar altogether, as many games do.
     pub menu_bar_removed: bool,
+    /// The menu bar slides in on demand, as it does over full-screen apps.
+    pub menu_bar_tucked: bool,
     /// One of its windows covers the whole screen, menu bar included.
     pub covers_screen: bool,
     pub path: String,
@@ -23,6 +25,11 @@ impl Front {
 
     pub fn hides_island(&self) -> bool {
         self.is_game() && self.fills_screen()
+    }
+
+    /// A full-screen app rather than a desktop, with or without windows on it.
+    pub fn off_desktop(&self) -> bool {
+        self.fills_screen() || self.menu_bar_tucked
     }
 
     pub fn fills_screen(&self) -> bool {
@@ -45,6 +52,9 @@ mod tests {
             ..Front::default()
         };
         assert!(!claude.hides_island());
+        assert!(claude.off_desktop());
+        assert!(Front { menu_bar_tucked: true, ..Front::default() }.off_desktop());
+        assert!(!Front::default().off_desktop());
         // However macOS describes it, an app that is no game keeps the island.
         let odd = Front { menu_bar_removed: true, covers_screen: true, ..Front::default() };
         assert!(!odd.hides_island());

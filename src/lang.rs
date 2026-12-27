@@ -104,6 +104,9 @@ texts! {
     HaloDetail: "Pick a color, or use the box on the right for any other.",
         "Vyberte barvu, nebo si vpravo nastavte vlastní.",
         "Elige un color, o usa el cuadro de la derecha para cualquier otro.";
+    ShowHalo: "Show the halo", "Zobrazovat záři", "Mostrar el halo";
+    HaloAlways: "All the time", "Pořád", "Siempre";
+    HaloDesktop: "Only on the desktop", "Jen na ploše", "Solo en el escritorio";
     NoHalo: "No halo", "Bez záře", "Sin halo";
     CustomColor: "Any color", "Vlastní barva", "Cualquier color";
     Purple: "Purple", "Fialová", "Morado";

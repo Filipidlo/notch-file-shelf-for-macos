@@ -102,6 +102,8 @@ pub struct App {
     hidden: Cell<bool>,
     ticks: Cell<u32>,
     settings: OnceCell<Retained<NSWindow>>,
+    /// A full-screen app is showing instead of a desktop.
+    off_desktop: Cell<bool>,
 }
 
 pub fn run() {
@@ -271,6 +273,7 @@ fn launch(delegate: &Delegate) {
         hidden: Cell::new(false),
         ticks: Cell::new(0),
         settings: OnceCell::new(),
+        off_desktop: Cell::new(false),
     }));
     APP.with(|a| {
         let _ = a.set(app);
@@ -443,6 +446,7 @@ impl App {
             return;
         }
         let front = system::front_app(self.mtm, self.layout.get().screen);
+        self.note_desktop(front.off_desktop());
         let full = front.hides_island();
         if full == self.hidden.get() {
             return;
@@ -484,8 +488,15 @@ impl App {
     pub fn space_changed(&self) {
         let front = system::front_app(self.mtm, self.layout.get().screen);
         log(&format!("switched screens, island hidden: {}, {front:?}", self.hidden.get()));
+        self.off_desktop.set(front.off_desktop());
         if !self.hidden.get() {
             self.catcher.orderFrontRegardless();
+            self.show_halo();
+        }
+    }
+
+    fn note_desktop(&self, off: bool) {
+        if off != self.off_desktop.replace(off) {
             self.show_halo();
         }
     }
@@ -493,7 +504,8 @@ impl App {
     // MARK: Look
 
     fn show_halo(&self) {
-        let Some(color) = look::halo() else {
+        let away = self.hidden.get() || (look::halo_on_desktop_only() && self.off_desktop.get());
+        let Some(color) = look::halo().filter(|_| !away) else {
             self.halo_panel.orderOut(None);
             return;
         };
@@ -502,9 +514,12 @@ impl App {
             self.halo.setStrokeColor(Some(&color));
             self.halo.setShadowColor(Some(&color));
         });
-        if !self.hidden.get() {
-            self.halo_panel.orderFrontRegardless();
-        }
+        self.halo_panel.orderFrontRegardless();
+    }
+
+    pub fn set_halo_on_desktop_only(&self, only: bool) {
+        look::set_halo_on_desktop_only(only);
+        self.show_halo();
     }
 
     pub fn set_halo(&self, color: Option<Rgb>) {
@@ -847,9 +862,6 @@ impl App {
     }
 
     pub fn fill_menu(&self, menu: &NSMenu) {
-        let tick = |i: Retained<NSMenuItem>, on: bool| {
-            i.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff })
-        };
         menu.removeAllItems();
         if self.folder_blocked.get() {
             self.add(menu, t(T::AllowAccess), Some(sel!(fixAccess:)));
@@ -860,11 +872,6 @@ impl App {
         self.add(menu, t(T::ShowShelf), Some(sel!(showShelf:)));
         if !self.tiles.borrow().is_empty() {
             self.add(menu, t(T::TrashAll), Some(sel!(clearShelf:)));
-        }
-        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-        tick(self.add(menu, t(T::Instant), Some(sel!(toggleInstant:))), system::instant());
-        if let Some(on) = system::opens_at_login() {
-            tick(self.add(menu, t(T::Login), Some(sel!(toggleLogin:))), on);
         }
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         self.add(menu, t(T::ShowLog), Some(sel!(showLog:)));

@@ -7,7 +7,7 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 
 const W: f64 = 500.0;
-const H: f64 = 520.0;
+const H: f64 = 564.0;
 const EDGE: f64 = 20.0;
 const PAD: f64 = 16.0;
 
@@ -128,7 +128,7 @@ pub fn refresh(app: &App) {
     page.addSubview(&looks);
 
     // Halo
-    card(200.0, 118.0);
+    card(200.0, 162.0);
     text(t(T::Halo), 13.0, false, false, at(left, 214.0, 400.0, 18.0));
     text(t(T::HaloDetail), 11.0, false, true, at(left, 234.0, right - left, 16.0));
     let none = std::iter::once((T::NoHalo, None));
@@ -145,8 +145,21 @@ pub fn refresh(app: &App) {
     act(&well, target, sel!(haloColorPicked:));
     page.addSubview(&well);
 
+    text(t(T::ShowHalo), 13.0, false, false, at(left, 322.0, 200.0, 18.0));
+    let when = NSPopUpButton::initWithFrame_pullsDown(
+        NSPopUpButton::alloc(mtm),
+        at(right - 200.0, 317.0, 200.0, 26.0),
+        false,
+    );
+    for k in [T::HaloAlways, T::HaloDesktop] {
+        when.addItemWithTitle(&NSString::from_str(t(k)));
+    }
+    when.selectItemAtIndex(look::halo_on_desktop_only() as isize);
+    act(&when, target, sel!(haloPlaceChosen:));
+    page.addSubview(&when);
+
     // Switches
-    card(332.0, 146.0);
+    card(376.0, 146.0);
     let switch = |top: f64, on: bool, action| {
         let s = NSSwitch::new(mtm);
         s.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
@@ -155,12 +168,12 @@ pub fn refresh(app: &App) {
         act(&s, target, action);
         page.addSubview(&s);
     };
-    text(t(T::Instant), 13.0, false, false, at(left, 348.0, 330.0, 18.0));
-    text(t(T::InstantDetail), 11.0, false, true, at(left, 368.0, 340.0, 32.0));
-    switch(346.0, system::instant(), sel!(toggleInstant:));
+    text(t(T::Instant), 13.0, false, false, at(left, 392.0, 330.0, 18.0));
+    text(t(T::InstantDetail), 11.0, false, true, at(left, 412.0, 340.0, 32.0));
+    switch(390.0, system::instant(), sel!(toggleInstant:));
     if let Some(on) = system::opens_at_login() {
-        text(t(T::Login), 13.0, false, false, at(left, 432.0, 330.0, 18.0));
-        switch(429.0, on, sel!(toggleLogin:));
+        text(t(T::Login), 13.0, false, false, at(left, 476.0, 330.0, 18.0));
+        switch(473.0, on, sel!(toggleLogin:));
     }
     window.setContentView(Some(&page));
     mark_halo(app);

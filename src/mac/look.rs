@@ -36,6 +36,14 @@ pub fn save_halo(color: Option<Rgb>) {
     save(ns_string!("halo"), &rgb_to_text(color));
 }
 
+/// Whether the halo stays away from full-screen apps.
+pub fn halo_on_desktop_only() -> bool {
+    NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("haloDesktopOnly"))
+}
+pub fn set_halo_on_desktop_only(only: bool) {
+    NSUserDefaults::standardUserDefaults().setBool_forKey(only, ns_string!("haloDesktopOnly"));
+}
+
 fn save(key: &NSString, value: &str) {
     unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&NSString::from_str(value)), key) };
 }

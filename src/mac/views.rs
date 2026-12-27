@@ -727,6 +727,11 @@ define_class!(
                 settings::refresh(app);
             });
         }
+        #[unsafe(method(haloPlaceChosen:))]
+        fn halo_place_chosen(&self, s: &NSPopUpButton) {
+            let only = s.indexOfSelectedItem() == 1;
+            with_app(|app| app.set_halo_on_desktop_only(only));
+        }
         // Called again and again while the user moves around the colour panel,
         // so the window is left alone.
         #[unsafe(method(haloColorPicked:))]

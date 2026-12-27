@@ -14,10 +14,10 @@ Works on macOS 12 or later, on Apple silicon and Intel Macs. On a screen without
   - **Copy** keeps the original where it is. This is also what happens if you don't choose within 15 seconds.
 - **Gives them back.** Drag anything from the shelf into an app or folder. Once used, it leaves the shelf.
 - **Remembers.** Everything is still there after a restart.
-- **Looks the way you like.** Right-click the island and choose **Settings** for the language (English, Czech or Spanish), a dark or light island, and a colored halo around the notch.
+- **Looks the way you like.** Right-click the island and choose **Settings** for the language (English, Czech or Spanish), a dark or light island, and a colored halo around the notch, shown all the time or only on the desktop.
 - **Stays out of games.** The island hides while a game is full screen: anything from Steam, or an app marked as a game.
 
-On the shelf, double-click an item to open it, click × to remove it, or right-click it for more. The menu bar icon has the settings, including **Open at Login**.
+On the shelf, double-click an item to open it, click × to remove it, or right-click it for more. **Settings**, in the island's right-click menu, has the rest, including **Open at Login**.
 
 ## Install
 
@@ -33,7 +33,7 @@ To update, quit the old version, replace the app and open the new one. macOS may
 - After a screenshot is caught, or a file is cut, the shelf holds the only copy. An original is deleted only once the shelf's copy is saved and identical.
 - Removed items go to the Trash. So do items you dragged out, an hour later, when the receiving app has surely read them.
 - Pictures that were already on your Desktop are never touched.
-- macOS holds each screenshot for about 5 seconds while it shows a preview in the corner. **Instant Screenshots** in the menu turns that preview off. If you drag the preview somewhere yourself, the shelf leaves that screenshot alone.
+- macOS holds each screenshot for about 5 seconds while it shows a preview in the corner. **Instant Screenshots** in Settings turns that preview off. If you drag the preview somewhere yourself, the shelf leaves that screenshot alone.
 - Screenshots copied only to the clipboard are not caught. Folders and apps can't be put on the shelf yet.
 - Dragging a file to the very top edge of the screen can open Mission Control. The island opens before you get there, so drop the file on it.
 
