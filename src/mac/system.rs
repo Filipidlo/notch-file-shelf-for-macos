@@ -2,6 +2,7 @@
 use super::{later, new_screenshot, on_main, with_app, Image};
 use crate::{
     games::Front,
+    lang::{t, T},
     layout::{is_preview_drag, Rect},
     watcher::Watcher,
 };
@@ -147,11 +148,9 @@ pub fn first_run(mtm: MainThreadMarker) {
     if !instant() {
         let choice = alert(
             mtm,
-            "Make screenshots fly in instantly?",
-            "macOS shows a small preview in the corner and holds each screenshot for about 5 seconds. \
-             Turning that preview off lets screenshots go to the shelf right away.\n\n\
-             This changes a macOS setting. You can switch it back any time from the Notch Shelf menu.",
-            &["Turn Off Preview", "Keep Preview"],
+            t(T::FirstTitle),
+            t(T::FirstText),
+            &[t(T::PreviewOff), t(T::PreviewKeep)],
         );
         if choice == 0 {
             set_instant(true);
@@ -348,6 +347,6 @@ pub fn toggle_login(mtm: MainThreadMarker) {
     if let Err(e) = result {
         let text = e.localizedDescription().to_string();
         log(&format!("open at login: {text}"));
-        alert(mtm, "Couldn't change Open at Login", &format!("{text}\n\nMake sure Notch Shelf is in your Applications folder."), &["OK"]);
+        alert(mtm, t(T::LoginFailed), &format!("{text}\n\n{}", t(T::LoginFailedText)), &["OK"]);
     }
 }

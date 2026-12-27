@@ -1,6 +1,7 @@
 //! The Objective-C classes AppKit talks to.
-use super::{anim, launch, system, white, with_app, Image};
+use super::{anim, later, launch, look, settings, system, white, with_app, Image};
 use crate::{
+    lang::{t, Lang, Rgb, T},
     layout::{TILE_H, TILE_RADIUS, TILE_W},
     store::{Item, Kind},
 };
@@ -10,7 +11,7 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_core_foundation::CGRect;
-use objc2_core_graphics::{CGImage, CGMutablePath};
+use objc2_core_graphics::{CGImage, CGMutablePath, CGPath};
 use objc2_foundation::*;
 use objc2_quartz_core::*;
 use std::{
@@ -100,6 +101,10 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _e: &NSEvent) {
             with_app(|app| app.open());
+        }
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, e: &NSEvent) {
+            with_app(|app| app.menu(None, e, self));
         }
     }
 
@@ -245,38 +250,119 @@ impl Choice {
         if let Some(l) = v.layer() {
             l.setCornerRadius(TILE_RADIUS);
         }
-        v.shade(0.14);
         track(&v);
-        let (title, detail, symbol) = if cut {
-            ("Cut", "Removes the original file", ns_string!("scissors"))
+        v.fill();
+        v
+    }
+
+    /// Draws the button in the current language and theme.
+    pub fn fill(&self) {
+        let mtm = self.mtm();
+        for old in self.subviews().iter() {
+            old.removeFromSuperview();
+        }
+        self.shade(0.14);
+        let (title, detail, symbol) = if *self.ivars() {
+            (T::Cut, T::CutDetail, ns_string!("scissors"))
         } else {
-            ("Copy", "Keeps the original where it is", ns_string!("doc.on.doc"))
+            (T::Copy, T::CopyDetail, ns_string!("doc.on.doc"))
         };
         let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
         if let Some(i) = NSImage::imageWithSystemSymbolName_accessibilityDescription(symbol, None) {
             let icon = NSImageView::imageViewWithImage(&i, mtm);
-            icon.setContentTintColor(Some(&white(0.95)));
+            icon.setContentTintColor(Some(&look::ink(0.95)));
             icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             icon.setFrame(rect(20.0, (TILE_H - 26.0) / 2.0, 26.0, 26.0));
-            v.addSubview(&icon);
+            self.addSubview(&icon);
         }
         for (text, font, tone, y, h) in [
             (title, NSFont::boldSystemFontOfSize(15.0), 0.95, 42.0, 20.0),
             (detail, NSFont::systemFontOfSize(11.0), 0.6, 24.0, 16.0),
         ] {
-            let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+            let label = NSTextField::labelWithString(&NSString::from_str(t(text)), mtm);
             label.setFont(Some(&font));
-            label.setTextColor(Some(&white(tone)));
+            label.setTextColor(Some(&look::ink(tone)));
             label.setFrame(rect(60.0, y, 205.0, h));
-            v.addSubview(&label);
+            self.addSubview(&label);
         }
-        v
     }
 
     fn shade(&self, tone: f64) {
         if let Some(l) = self.layer() {
-            l.setBackgroundColor(Some(&white(tone).CGColor()));
+            l.setBackgroundColor(Some(&look::ink(tone).CGColor()));
         }
+    }
+}
+
+// MARK: A halo colour in Settings
+
+define_class!(
+    // SAFETY: as above.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NotchShelfSwatch"]
+    #[ivars = (Option<Rgb>, Retained<CAShapeLayer>)]
+    pub struct Swatch;
+
+    unsafe impl NSObjectProtocol for Swatch {}
+
+    impl Swatch {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool {
+            true
+        }
+        // Present so that the matching mouseUp: comes here.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _e: &NSEvent) {}
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _e: &NSEvent) {
+            with_app(|app| app.set_halo(self.ivars().0));
+        }
+    }
+);
+
+impl Swatch {
+    /// `None` is the choice of no halo, drawn as a crossed-out circle.
+    pub fn new(mtm: MainThreadMarker, color: Option<Rgb>) -> Retained<Self> {
+        let ring = CAShapeLayer::layer();
+        let this = Self::alloc(mtm).set_ivars((color, ring.clone()));
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: ZERO] };
+        v.setWantsLayer(true);
+        let Some(host) = v.layer() else { return v };
+        let dot = CAShapeLayer::layer();
+        let circle = |inset: f64| unsafe {
+            let side = 28.0 - 2.0 * inset;
+            let r = CGRect::new(NSPoint::new(inset, inset), NSSize::new(side, side));
+            CGPath::with_ellipse_in_rect(r, std::ptr::null())
+        };
+        dot.setPath(Some(&circle(4.0)));
+        dot.setLineWidth(1.0);
+        dot.setStrokeColor(Some(&look::ink(0.25).CGColor()));
+        dot.setFillColor(Some(&color.map_or_else(NSColor::clearColor, look::color).CGColor()));
+        host.addSublayer(&dot);
+        if color.is_none() {
+            let slash = CAShapeLayer::layer();
+            let p = CGMutablePath::new();
+            unsafe {
+                CGMutablePath::move_to_point(Some(&p), std::ptr::null(), 7.0, 7.0);
+                CGMutablePath::add_line_to_point(Some(&p), std::ptr::null(), 21.0, 21.0);
+            }
+            slash.setPath(Some(&p));
+            slash.setLineWidth(1.5);
+            slash.setStrokeColor(Some(&look::ink(0.5).CGColor()));
+            host.addSublayer(&slash);
+        }
+        ring.setPath(Some(&circle(1.0)));
+        ring.setLineWidth(2.0);
+        ring.setFillColor(None);
+        ring.setStrokeColor(Some(&look::ink(0.85).CGColor()));
+        host.addSublayer(&ring);
+        v
+    }
+
+    pub fn mark(&self, halo: Option<Rgb>) {
+        let (color, ring) = self.ivars();
+        ring.setOpacity(if *color == halo { 1.0 } else { 0.0 });
     }
 }
 
@@ -403,9 +489,7 @@ impl Tile {
             picture.setCornerCurve(unsafe { kCACornerCurveContinuous });
             picture.setMasksToBounds(true);
             picture.setContentsScale(scale);
-            picture.setBackgroundColor(Some(&white(0.12).CGColor()));
             picture.setBorderWidth(0.5);
-            picture.setBorderColor(Some(&white(0.22).CGColor()));
 
             cross.setFrame(CROSS);
             cross.setContentsScale(scale);
@@ -428,6 +512,7 @@ impl Tile {
                 l.addSublayer(&cross);
             }
         });
+        v.restyle();
         if v.item().kind == Kind::File {
             v.show_icon(scale);
         }
@@ -456,7 +541,6 @@ impl Tile {
             label.setFrame(NSRect::new(NSPoint::new(8.0, 3.0), NSSize::new(TILE_W - 16.0, 14.0)));
             label.setContentsScale(scale);
             label.setFontSize(10.0);
-            label.setForegroundColor(Some(&white(0.85).CGColor()));
             unsafe {
                 label.setString(Some(&NSString::from_str(&self.item().name)));
                 label.setAlignmentMode(kCAAlignmentCenter);
@@ -466,6 +550,19 @@ impl Tile {
         });
         *self.ivars().image.borrow_mut() = Some(icon);
         let _ = self.ivars().name.set(label);
+        self.restyle();
+    }
+
+    /// Takes on the colours of the current theme.
+    pub fn restyle(&self) {
+        anim::instantly(|| {
+            let pic = &self.ivars().picture;
+            pic.setBackgroundColor(Some(&look::ink(0.12).CGColor()));
+            pic.setBorderColor(Some(&look::ink(0.22).CGColor()));
+            if let Some(name) = self.ivars().name.get() {
+                name.setForegroundColor(Some(&look::ink(0.85).CGColor()));
+            }
+        });
     }
 
     pub fn set_picture(&self, image: &Image) {
@@ -522,11 +619,18 @@ define_class!(
         fn did_finish_launching(&self, _n: &NSNotification) {
             launch(self);
         }
-        // Opening the app again while it runs shows the shelf.
+        // Opening the app again while it runs shows Settings.
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopened(&self, _a: &NSApplication, _v: bool) -> bool {
-            with_app(|app| app.show_briefly());
+            with_app(|app| settings::show(app));
             false
+        }
+    }
+
+    unsafe impl NSWindowDelegate for Delegate {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _n: &NSNotification) {
+            settings::closed(self.mtm());
         }
     }
 
@@ -584,19 +688,54 @@ define_class!(
         fn clear_shelf(&self, _s: Option<&AnyObject>) {
             let choice = system::alert(
                 self.mtm(),
-                "Move everything on the shelf to the Trash?",
-                "Screenshots are kept only on the shelf, so this removes them. You can still get them back from the Trash.",
-                &["Move to Trash", "Cancel"],
+                t(T::TrashAllTitle),
+                t(T::TrashAllText),
+                &[t(T::MoveToTrash), t(T::Cancel)],
             );
             if choice == 0 { with_app(|app| app.clear()) }
         }
         #[unsafe(method(toggleInstant:))]
         fn toggle_instant(&self, _s: Option<&AnyObject>) {
             system::set_instant(!system::instant());
+            later(0, |app| settings::refresh(app));
         }
         #[unsafe(method(toggleLogin:))]
         fn toggle_login(&self, _s: Option<&AnyObject>) {
             system::toggle_login(self.mtm());
+            later(0, |app| settings::refresh(app));
+        }
+        #[unsafe(method(showSettings:))]
+        fn show_settings(&self, _s: Option<&AnyObject>) {
+            // After the menu has gone, so the window is not opened behind it.
+            later(0, |app| settings::show(app));
+        }
+        #[unsafe(method(languageChosen:))]
+        fn language_chosen(&self, s: &NSPopUpButton) {
+            if let Some(l) = Lang::ALL.get(s.indexOfSelectedItem().max(0) as usize) {
+                look::set_language(*l);
+            }
+            later(0, |app| {
+                app.restyle();
+                settings::refresh(app);
+            });
+        }
+        #[unsafe(method(appearanceChosen:))]
+        fn appearance_chosen(&self, s: &NSSegmentedControl) {
+            look::set_light(s.selectedSegment() == 1);
+            later(0, |app| {
+                app.restyle();
+                settings::refresh(app);
+            });
+        }
+        // Called again and again while the user moves around the colour panel,
+        // so the window is left alone.
+        #[unsafe(method(haloColorPicked:))]
+        fn halo_color_picked(&self, s: &NSColorWell) {
+            if let Some(c) = s.color().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) {
+                let part = |v: f64| v.clamp(0.0, 1.0);
+                let rgb = [part(c.redComponent()), part(c.greenComponent()), part(c.blueComponent())];
+                with_app(|app| app.set_halo(Some(rgb)));
+            }
         }
         #[unsafe(method(fixAccess:))]
         fn fix_access(&self, _s: Option<&AnyObject>) {

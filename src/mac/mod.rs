@@ -1,10 +1,13 @@
 //! The macOS app: a tiny window sits on the notch and, on hover or drag,
 //! brings up the shelf window.
 mod anim;
+mod look;
+mod settings;
 mod system;
 mod views;
 
 use crate::{
+    lang::{t, Rgb, T},
     layout::{self, Layout, Rect},
     store::{self, Item, Kind, Store},
 };
@@ -63,6 +66,9 @@ pub struct App {
     layout: Cell<Layout>,
     scale: Cell<f64>,
 
+    /// The glow sits behind the island and follows its outline.
+    halo_panel: Retained<NSPanel>,
+    halo: Retained<CAShapeLayer>,
     catcher: Retained<NSPanel>,
     shelf: Retained<NSPanel>,
     island: Retained<NSView>,
@@ -95,6 +101,7 @@ pub struct App {
     /// Something fills the screen, so the island stays away.
     hidden: Cell<bool>,
     ticks: Cell<u32>,
+    settings: OnceCell<Retained<NSWindow>>,
 }
 
 pub fn run() {
@@ -140,19 +147,33 @@ fn plain_view(mtm: MainThreadMarker) -> Retained<NSView> {
 /// Called once, from `applicationDidFinishLaunching`.
 fn launch(delegate: &Delegate) {
     let mtm = delegate.mtm();
+    look::load();
+    look::apply_to_app(mtm);
     log(&format!("launch {} on {}", env!("CARGO_PKG_VERSION"), NSProcessInfo::processInfo().operatingSystemVersionString()));
     let root_dir = system::home().join("Library/Application Support/Notch Shelf");
     let store = match Store::open(root_dir) {
         Ok(s) => s,
         Err(e) => {
             log(&format!("cannot open shelf folder: {e}"));
-            system::alert(mtm, "Notch Shelf can't open its folder", &e.to_string(), &["Quit"]);
+            system::alert(mtm, t(T::FolderFailed), &e.to_string(), &[t(T::Quit)]);
             NSApplication::sharedApplication(mtm).terminate(None);
             return;
         }
     };
 
     // Just above the menu bar (24), below menus (101).
+    let halo_panel = panel(mtm, 26);
+    halo_panel.setIgnoresMouseEvents(true);
+    let halo_view = plain_view(mtm);
+    halo_panel.setContentView(Some(&halo_view));
+    let halo = CAShapeLayer::layer();
+    halo.setLineWidth(3.0);
+    halo.setShadowOffset(NSSize::new(0.0, 0.0));
+    halo.setShadowRadius(9.0);
+    halo.setShadowOpacity(1.0);
+    if let Some(l) = halo_view.layer() {
+        l.addSublayer(&halo);
+    }
     let catcher = panel(mtm, 27);
     catcher.setContentView(Some(&Catcher::new(mtm)));
     let shelf = panel(mtm, 28);
@@ -168,7 +189,6 @@ fn launch(delegate: &Delegate) {
     let island = plain_view(mtm);
     let mask = CAShapeLayer::layer();
     if let Some(l) = island.layer() {
-        l.setBackgroundColor(Some(&NSColor::blackColor().CGColor()));
         unsafe { l.setMask(Some(&mask)) };
     }
     root.addSubview(&island);
@@ -184,7 +204,6 @@ fn launch(delegate: &Delegate) {
     let strip = plain_view(mtm);
     clip.addSubview(&strip);
     let hint = NSTextField::labelWithString(ns_string!(""), mtm);
-    hint.setTextColor(Some(&white(0.55)));
     hint.setFont(Some(&NSFont::systemFontOfSize(13.0)));
     hint.setAlignment(NSTextAlignment::Center);
     content.addSubview(&hint);
@@ -196,8 +215,6 @@ fn launch(delegate: &Delegate) {
     let drop_glow = CALayer::layer();
     drop_glow.setCornerRadius(layout::TILE_RADIUS + 4.0);
     drop_glow.setBorderWidth(2.0);
-    drop_glow.setBorderColor(Some(&white(0.6).CGColor()));
-    drop_glow.setBackgroundColor(Some(&white(0.08).CGColor()));
     drop_glow.setOpacity(0.0);
     if let Some(l) = content.layer() {
         l.addSublayer(&drop_glow);
@@ -223,6 +240,8 @@ fn launch(delegate: &Delegate) {
         store: RefCell::new(store),
         layout: Cell::new(Layout::new(Rect::new(0.0, 0.0, 1440.0, 900.0), 0.0, None, 24.0)),
         scale: Cell::new(2.0),
+        halo_panel,
+        halo,
         catcher,
         shelf,
         island,
@@ -251,6 +270,7 @@ fn launch(delegate: &Delegate) {
         drops: Cell::new(0),
         hidden: Cell::new(false),
         ticks: Cell::new(0),
+        settings: OnceCell::new(),
     }));
     APP.with(|a| {
         let _ = a.set(app);
@@ -263,6 +283,7 @@ fn launch(delegate: &Delegate) {
         app.tiles.borrow_mut().push(tile);
     }
     app.arrange(false);
+    app.restyle();
     app.catcher.orderFrontRegardless();
     app.load_thumbnails(items);
 
@@ -317,6 +338,7 @@ impl App {
         self.catcher.setFrame_display(ns(l.notch), true);
         self.shelf.setFrame_display(ns(l.panel), true);
         self.sky.setFrame_display(ns(l.screen), true);
+        self.halo_panel.setFrame_display(ns(l.panel), true);
         let full = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(l.panel.w, l.panel.h));
         anim::instantly(|| {
             self.island.setFrame(full);
@@ -330,8 +352,12 @@ impl App {
             self.drop_glow.setFrame(ns(l.clip.grown(6.0)));
             self.mask.setFrame(full);
             self.mask.setContentsScale(self.scale.get());
-            self.mask.removeAllAnimations();
-            self.mask.setPath(Some(&anim::island_path(&l, self.state.get() == State::Open)));
+            self.halo.setFrame(full);
+            self.halo.setContentsScale(self.scale.get());
+            for shape in [&self.mask, &self.halo] {
+                shape.removeAllAnimations();
+                shape.setPath(Some(&anim::island_path(&l, self.state.get() == State::Open)));
+            }
         });
         self.arrange(false);
     }
@@ -345,7 +371,9 @@ impl App {
         self.ticks_outside.set(0);
         self.update_hint();
         self.shelf.orderFrontRegardless();
-        anim::morph(&self.mask, &anim::island_path(&self.layout.get(), true), true);
+        for shape in [&self.mask, &self.halo] {
+            anim::morph(shape, &anim::island_path(&self.layout.get(), true), true);
+        }
         anim::fade(&self.content, 1.0, 0.22, 0.08);
     }
 
@@ -358,7 +386,9 @@ impl App {
         self.generation.set(gen);
         self.glow(false);
         anim::fade(&self.content, 0.0, 0.12, 0.0);
-        anim::morph(&self.mask, &anim::island_path(&self.layout.get(), false), false);
+        for shape in [&self.mask, &self.halo] {
+            anim::morph(shape, &anim::island_path(&self.layout.get(), false), false);
+        }
         later(450, move |app| {
             if app.generation.get() == gen {
                 app.finish_closing();
@@ -422,19 +452,23 @@ impl App {
         if full {
             self.generation.set(self.generation.get() + 1);
             self.catcher.orderOut(None);
+            self.halo_panel.orderOut(None);
             self.sky.orderOut(None);
             if self.state.get() != State::Closed {
                 self.state.set(State::Closing);
                 self.glow(false);
                 self.content.setAlphaValue(0.0);
                 anim::instantly(|| {
-                    self.mask.removeAllAnimations();
-                    self.mask.setPath(Some(&anim::island_path(&self.layout.get(), false)));
+                    for shape in [&self.mask, &self.halo] {
+                        shape.removeAllAnimations();
+                        shape.setPath(Some(&anim::island_path(&self.layout.get(), false)));
+                    }
                 });
                 self.finish_closing();
             }
         } else {
             self.catcher.orderFrontRegardless();
+            self.show_halo();
         }
     }
 
@@ -452,7 +486,48 @@ impl App {
         log(&format!("switched screens, island hidden: {}, {front:?}", self.hidden.get()));
         if !self.hidden.get() {
             self.catcher.orderFrontRegardless();
+            self.show_halo();
         }
+    }
+
+    // MARK: Look
+
+    fn show_halo(&self) {
+        let Some(color) = look::halo() else {
+            self.halo_panel.orderOut(None);
+            return;
+        };
+        let color = look::color(color).CGColor();
+        anim::instantly(|| {
+            self.halo.setStrokeColor(Some(&color));
+            self.halo.setShadowColor(Some(&color));
+        });
+        if !self.hidden.get() {
+            self.halo_panel.orderFrontRegardless();
+        }
+    }
+
+    pub fn set_halo(&self, color: Option<Rgb>) {
+        look::save_halo(color);
+        self.show_halo();
+        settings::mark_halo(self);
+    }
+
+    /// Redraws everything after a change of theme or language.
+    pub fn restyle(&self) {
+        look::apply_to_app(self.mtm);
+        anim::instantly(|| {
+            if let Some(l) = self.island.layer() {
+                l.setBackgroundColor(Some(&look::island().CGColor()));
+            }
+            self.drop_glow.setBorderColor(Some(&look::ink(0.6).CGColor()));
+            self.drop_glow.setBackgroundColor(Some(&look::ink(0.08).CGColor()));
+        });
+        self.hint.setTextColor(Some(&look::ink(0.6)));
+        self.choices.iter().for_each(|c| c.fill());
+        self.tiles.borrow().iter().for_each(|t| t.restyle());
+        self.update_hint();
+        self.show_halo();
     }
 
     fn pin(&self, ms: u64) {
@@ -474,9 +549,9 @@ impl App {
     fn update_hint(&self) {
         let empty = self.tiles.borrow().is_empty();
         let text = if self.folder_blocked.get() {
-            "Can't see your screenshots folder. Right-click here to fix it."
+            t(T::HintBlocked)
         } else {
-            "Take a screenshot, or drop a file here"
+            t(T::Hint)
         };
         self.hint.setStringValue(&NSString::from_str(text));
         let asking = !self.waiting.borrow().is_empty();
@@ -703,7 +778,9 @@ impl App {
         let gen = self.generation.get() + 1;
         self.generation.set(gen);
         self.shelf.orderFrontRegardless();
-        anim::swell(&self.mask, &self.layout.get());
+        for shape in [&self.mask, &self.halo] {
+            anim::swell(shape, &self.layout.get());
+        }
         later(anim::SWELL_MS + 40, move |app| {
             if app.generation.get() == gen {
                 app.finish_closing();
@@ -745,11 +822,11 @@ impl App {
         let menu = NSMenu::new(self.mtm);
         *self.menu_target.borrow_mut() = for_item.map(|i| i.id.clone());
         if for_item.is_some() {
-            self.add(&menu, "Open", Some(sel!(openItem:)));
-            self.add(&menu, "Copy", Some(sel!(copyItem:)));
-            self.add(&menu, "Show in Finder", Some(sel!(revealItem:)));
+            self.add(&menu, t(T::Open), Some(sel!(openItem:)));
+            self.add(&menu, t(T::Copy), Some(sel!(copyItem:)));
+            self.add(&menu, t(T::ShowInFinder), Some(sel!(revealItem:)));
             menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-            self.add(&menu, "Remove from Shelf", Some(sel!(removeItem:)));
+            self.add(&menu, t(T::Remove), Some(sel!(removeItem:)));
         } else {
             self.fill_menu(&menu);
         }
@@ -775,22 +852,24 @@ impl App {
         };
         menu.removeAllItems();
         if self.folder_blocked.get() {
-            self.add(menu, "Allow Access to Screenshots…", Some(sel!(fixAccess:)));
+            self.add(menu, t(T::AllowAccess), Some(sel!(fixAccess:)));
             menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         }
-        self.add(menu, "Show Shelf", Some(sel!(showShelf:)));
+        self.add(menu, t(T::Settings), Some(sel!(showSettings:)));
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        self.add(menu, t(T::ShowShelf), Some(sel!(showShelf:)));
         if !self.tiles.borrow().is_empty() {
-            self.add(menu, "Move All to Trash…", Some(sel!(clearShelf:)));
+            self.add(menu, t(T::TrashAll), Some(sel!(clearShelf:)));
         }
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-        tick(self.add(menu, "Instant Screenshots", Some(sel!(toggleInstant:))), system::instant());
+        tick(self.add(menu, t(T::Instant), Some(sel!(toggleInstant:))), system::instant());
         if let Some(on) = system::opens_at_login() {
-            tick(self.add(menu, "Open at Login", Some(sel!(toggleLogin:))), on);
+            tick(self.add(menu, t(T::Login), Some(sel!(toggleLogin:))), on);
         }
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-        self.add(menu, "Show Log File", Some(sel!(showLog:)));
-        self.add(menu, &format!("Version {}", env!("CARGO_PKG_VERSION")), None);
-        self.add(menu, "Quit Notch Shelf", Some(sel!(quit:)));
+        self.add(menu, t(T::ShowLog), Some(sel!(showLog:)));
+        self.add(menu, &format!("{} {}", t(T::Version), env!("CARGO_PKG_VERSION")), None);
+        self.add(menu, t(T::Quit), Some(sel!(quit:)));
     }
 
     fn target_path(&self) -> Option<PathBuf> {

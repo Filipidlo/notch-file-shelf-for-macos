@@ -1,5 +1,6 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod games;
+mod lang;
 mod layout;
 #[cfg(target_os = "macos")]
 mod mac;

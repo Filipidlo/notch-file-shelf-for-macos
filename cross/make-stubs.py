@@ -7,7 +7,7 @@ out, zig, *lists = sys.argv[1:]
 RULES = [
     (r"_k?CGImageSource", "ImageIO"), (r"_CG[A-Z]", "CoreGraphics"), (r"_k?CF[A-Z]", "CoreFoundation"),
     (r"_k?CA[A-Z]", "QuartzCore"), (r"_NSHomeDirectory$", "Foundation"),
-    (r"_NS(Pasteboard|Application|Workspace)", "AppKit"), (r"_(objc|class|sel|ivar|object)_", "objc"),
+    (r"_NS(Pasteboard|Application|Workspace|Appearance)", "AppKit"), (r"_(objc|class|sel|ivar|object)_", "objc"),
 ]
 VERSION_C = {"AppKit", "Foundation"}
 FRAMEWORKS = """AppKit Foundation CoreFoundation CoreGraphics QuartzCore ImageIO ServiceManagement CoreText

@@ -14,6 +14,7 @@ Works on macOS 12 or later, on Apple silicon and Intel Macs. On a screen without
   - **Copy** keeps the original where it is. This is also what happens if you don't choose within 15 seconds.
 - **Gives them back.** Drag anything from the shelf into an app or folder. Once used, it leaves the shelf.
 - **Remembers.** Everything is still there after a restart.
+- **Looks the way you like.** Right-click the island and choose **Settings** for the language (English, Czech or Spanish), a dark or light island, and a colored halo around the notch.
 - **Stays out of games.** The island hides while a game is full screen: anything from Steam, or an app marked as a game.
 
 On the shelf, double-click an item to open it, click × to remove it, or right-click it for more. The menu bar icon has the settings, including **Open at Login**.
@@ -49,8 +50,10 @@ Written in Rust, using Apple's own frameworks.
 | `src/store.rs` | What is on the shelf and how it is saved. New kinds of item, such as apps, start with `Kind` here. |
 | `src/watcher.rs` | Notices new screenshots. |
 | `src/games.rs` | Decides when a full-screen game hides the island. |
+| `src/lang.rs` | Every text in every language, and the halo colors. |
 | `src/layout.rs` | Sizes and positions. |
 | `src/mac/mod.rs`, `views.rs` | The windows, tiles, buttons and menus. |
+| `src/mac/settings.rs`, `look.rs` | The Settings window, and the theme and halo it controls. |
 | `src/mac/anim.rs` | Motion. |
 | `src/mac/system.rs` | Screenshot settings, drags, log and login item. |
 | `cross/` | Lets the app be built without a Mac. |

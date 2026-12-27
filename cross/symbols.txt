@@ -212,3 +212,6 @@ __NSConcreteStackBlock
 _CGWindowListCopyWindowInfo
 _NSPasteboardNameDrag
 _NSWorkspaceActiveSpaceDidChangeNotification
+_NSAppearanceNameAqua
+_NSAppearanceNameDarkAqua
+_CGPathCreateWithEllipseInRect
