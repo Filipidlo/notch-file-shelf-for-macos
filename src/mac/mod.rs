@@ -381,7 +381,9 @@ impl App {
             let pinned = self.menu_open.get()
                 || !self.waiting.borrow().is_empty()
                 || self.pinned_until.get().is_some_and(|t| t > Instant::now());
-            if pinned || on_notch || l.island.grown(8.0).contains(p.x, p.y) {
+            let incoming =
+                system::mouse_down() && !self.dragging_out.get() && l.approach().contains(p.x, p.y);
+            if pinned || incoming || on_notch || l.island.grown(8.0).contains(p.x, p.y) {
                 self.ticks_outside.set(0);
             } else {
                 self.ticks_outside.set(self.ticks_outside.get() + 1);
@@ -398,10 +400,16 @@ impl App {
 
     /// Hides the island while a game is full screen. Other apps keep it.
     fn make_way(&self) {
-        let full = system::game_is_full_screen(self.mtm, self.layout.get().screen);
+        // Never pull the island away from under a drag or an open question.
+        if !self.hidden.get() && (system::mouse_down() || !self.waiting.borrow().is_empty()) {
+            return;
+        }
+        let game = system::full_screen_game(self.mtm, self.layout.get().screen);
+        let full = game.is_some();
         if full == self.hidden.get() {
             return;
         }
+        log(&game.map_or("showing the island again".into(), |g| format!("hiding the island for {g}")));
         self.hidden.set(full);
         if full {
             self.generation.set(self.generation.get() + 1);

@@ -194,7 +194,7 @@ fn drag_board() -> Retained<NSPasteboard> {
 /// down; it only moves on once a real drag with contents begins.
 fn follow_drag(from: (f64, f64), before: isize) {
     later(40, move |app| {
-        if NSEvent::pressedMouseButtons() & 1 == 0 {
+        if !mouse_down() {
             return;
         }
         let p = NSEvent::mouseLocation();
@@ -257,9 +257,10 @@ pub fn watch_screenshots() {
     });
 }
 
-pub fn game_is_full_screen(mtm: MainThreadMarker, screen: Rect) -> bool {
+/// Describes the full-screen game in front, if there is one.
+pub fn full_screen_game(mtm: MainThreadMarker, screen: Rect) -> Option<String> {
     type Options = NSApplicationPresentationOptions;
-    let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return false };
+    let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return None };
     let options = NSApplication::sharedApplication(mtm).currentSystemPresentationOptions();
     let mut front = Front {
         native_full_screen: options.contains(Options::FullScreen),
@@ -268,7 +269,7 @@ pub fn game_is_full_screen(mtm: MainThreadMarker, screen: Rect) -> bool {
         ..Front::default()
     };
     if !front.native_full_screen && !front.menu_bar_removed && !front.covers_screen {
-        return false;
+        return None;
     }
     if let Some(url) = app.bundleURL().or_else(|| app.executableURL()) {
         front.path = url.path().map(|p| p.to_string()).unwrap_or_default();
@@ -284,7 +285,16 @@ pub fn game_is_full_screen(mtm: MainThreadMarker, screen: Rect) -> bool {
                 .any(|n| n.boolValue());
         }
     }
-    front.hides_island()
+    front.hides_island().then(|| {
+        format!(
+            "{} (native {}, no menu bar {}, covers {}, game {})",
+            front.path, front.native_full_screen, front.menu_bar_removed, front.covers_screen, front.is_game()
+        )
+    })
+}
+
+pub fn mouse_down() -> bool {
+    NSEvent::pressedMouseButtons() & 1 != 0
 }
 
 /// Whether an ordinary window of process `pid` covers the whole screen.
@@ -300,7 +310,9 @@ fn covers(pid: i32, screen: Rect) -> bool {
         let bounds = w.objectForKey(ns_string!("kCGWindowBounds")).and_then(|b| b.downcast::<NSDictionary>().ok());
         let Some(b) = bounds else { return false };
         number(&w, ns_string!("kCGWindowOwnerPID")) == Some(pid as f64)
-            && number(&w, ns_string!("kCGWindowLayer")).is_some_and(|l| l >= 0.0)
+            // Ordinary windows only: a drag's picture also travels in a
+            // screen-sized window, on a higher layer.
+            && number(&w, ns_string!("kCGWindowLayer")) == Some(0.0)
             && number(&w, ns_string!("kCGWindowAlpha")).is_some_and(|a| a > 0.0)
             && number(&b, ns_string!("X")).is_some_and(|x| (x - screen.x).abs() < 1.5)
             && number(&b, ns_string!("Width")).is_some_and(|v| v >= screen.w - 1.0)
